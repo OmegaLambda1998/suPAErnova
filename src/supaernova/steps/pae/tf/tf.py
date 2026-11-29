@@ -521,17 +521,7 @@ class TFPAEDecoder(ks.layers.Layer):
     ) -> tf.Tensor:
         training = False if training is None else training
         testing = False if testing is None else testing
-        synth_amp = super().__call__(
-            inputs,
-            mask=mask,
-            sn_mask=sn_mask,
-            spec_mask=spec_mask,
-            wl_mask=wl_mask,
-            training=training,
-            testing=testing,
-        )
-
-        if not any(
+        with_photometry = not any(
             v is None
             for v in (
                 wavelength,
@@ -541,19 +531,43 @@ class TFPAEDecoder(ks.layers.Layer):
                 spectra_mask,
                 phot_mask,
             )
-        ):
-            (
-                synth_amp,
-                _,
-            ) = photometry(
-                wavelength,
-                synth_amp,
-                sigma,
-                throughput,
-                effective_wavelength,
-                spectra_mask,
-                phot_mask,
+        )
+        if not with_photometry:
+            return super().__call__(
+                inputs,
+                mask=mask,
+                sn_mask=sn_mask,
+                spec_mask=spec_mask,
+                wl_mask=wl_mask,
+                training=training,
+                testing=testing,
             )
+
+        # Decode over the whole valid wavelength range, so bands are integrated over
+        # their full filter, then cut down to `mask`
+        synth_amp = super().__call__(
+            inputs,
+            mask=wl_mask,
+            sn_mask=sn_mask,
+            spec_mask=spec_mask,
+            wl_mask=wl_mask,
+            training=training,
+            testing=testing,
+        )
+        (
+            synth_amp,
+            _,
+        ) = photometry(
+            wavelength,
+            synth_amp,
+            sigma,
+            throughput,
+            effective_wavelength,
+            spectra_mask,
+            phot_mask,
+        )
+        if mask is not None:
+            synth_amp = tf.where(mask, synth_amp, tf.zeros_like(synth_amp))
         return synth_amp
 
 

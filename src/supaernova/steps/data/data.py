@@ -22,7 +22,7 @@ from supaernova.steps import Step
 from supaernova.steps.pae.tf.photometry import photometry
 from supaernova.steps.variants import Variant
 from supaernova.utils import resolve_path
-from supaernova.utils.photometry import Filter
+from supaernova.utils.photometry import Filter, band_validity, likelihood_mask
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
@@ -959,9 +959,12 @@ class Data(Step[DataConfig]):
             laser_mask = laser_mask | laser_mask_min | laser_mask_max
             laser_width -= 1
 
-        # Laser lines are a spectroscopic artefact. A photometric row is zero except at
-        # its effective wavelength, so the neighbour test would flag every bright point.
-        laser_mask &= data["spectra_mask"].astype(bool)
+        # Laser lines are a spectroscopic artefact. A photometric row read from a file
+        # is zero except at its effective wavelength, so the neighbour test would flag
+        # every bright point. Synthetic photometry is integrated from full spectra, so
+        # there they must be found for the band validity check to see them.
+        if not no_filt_defined:
+            laser_mask &= data["spectra_mask"].astype(bool)
 
         data["laser_mask"] = laser_mask
         data["mask"] &= ~laser_mask
@@ -985,8 +988,8 @@ class Data(Step[DataConfig]):
         data["time"] = (data["phase"] - min_phase) / (max_phase - min_phase)
         # data["time"][~spec_mask] = -np.inf
 
-        # Scale observed uncertainty to account for fitting degrees of freedom, and an error floor
-        data["sigma"] = 1.4 * data["sigma"] + 4e-10
+        # Scale observed uncertainty to account for fitting degrees of freedom
+        data["sigma"] = 1.4 * data["sigma"]
 
         data["mask"] = data["mask"].astype(np.int32)
 
@@ -1023,24 +1026,75 @@ class Data(Step[DataConfig]):
             throughput = throughput * filter_row_mask[:, :, None, :]
             effective_wavelength = effective_wavelength * filter_row_mask[:, :, None, :]
 
+        # A band is valid only if every pixel its filter covers is valid, and the
+        # filter lies inside the wavelength grid. An invalid band is dropped here, so
+        # the likelihood never sees a band the model can't integrate over fully.
+        pixel_valid = (
+            data["mask"].astype(bool)
+            & np.isfinite(data["amplitude"])
+            & np.isfinite(data["sigma"])
+            & (data["sigma"] > 0)
+        )
+        # A real photometric row has data at one bin only, but its model band is
+        # integrated over its whole filter, so that must lie in the valid range
+        support = np.array(
+            [
+                [
+                    f.wavelength[f.throughput > 0].min(),
+                    f.wavelength[f.throughput > 0].max(),
+                ]
+                for f in self.filters.values()
+            ]
+        ).reshape(-1, 2)
+        band_ok = band_validity(
+            throughput,
+            effective_wavelength,
+            pixel_valid,
+            pixel_valid if no_filt_defined else data["wl_mask"].astype(bool),
+            data["phot_mask"],
+            None if no_filt_defined else support,
+            wl,
+        )
+        effective_wavelength[..., :-1] *= band_ok[:, :, None, :]
+
+        spectrum_row = data["spectra_mask"].astype(bool)[..., 0]
+        if (spectrum_row & band_ok.any(axis=-1)).any():
+            self.log.error(
+                "A row can't be both a spectrum and photometry: its bands would add "
+                "to its spectrum at the effective wavelength"
+            )
+            msg = "Row is both a spectrum and photometry"
+            raise ValueError(msg)
+
+        # Rows with no valid band stop being photometry
+        data["phot_mask"] = (
+            data["phot_mask"].astype(bool) & band_ok.any(axis=-1)[..., None]
+        ).astype(data["phot_mask"].dtype)
+
+        # Only the bins holding a datum are unmasked: a spectrum's valid pixels, and a
+        # photometric row's effective wavelengths
+        mask = likelihood_mask(spectrum_row, pixel_valid, effective_wavelength)
+        data["mask"] = mask.astype(np.int32)
+
         data["throughput"] = throughput
         data["effective_wavelength"] = effective_wavelength
 
         if no_filt_defined:
             amp, sigma = photometry(
                 data["wavelength"],
-                data["amplitude"],
-                data["sigma"],
+                np.where(pixel_valid, data["amplitude"], 0.0),
+                np.where(pixel_valid, data["sigma"], 0.0),
                 data["throughput"],
                 data["effective_wavelength"],
                 data["spectra_mask"],
                 data["phot_mask"],
             )
-            amp = amp.numpy()
-            sigma = sigma.numpy()
-            amp[~data["mask"].astype(bool)] = 0
-            data["amplitude"] = amp
-            data["sigma"] = sigma
+            data["amplitude"] = amp.numpy()
+            data["sigma"] = sigma.numpy()
+
+        # Nothing outside the mask is a datum
+        data["amplitude"] = np.where(mask, data["amplitude"], 0.0)
+        data["sigma"] = np.where(mask, data["sigma"], 1.0)
 
         # Only needed temporarily, so delete before validating
         del data["filt"]

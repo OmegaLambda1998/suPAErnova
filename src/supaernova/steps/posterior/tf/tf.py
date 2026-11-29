@@ -130,6 +130,21 @@ class TFPosteriorModel(ks.Model):
         )
         self.wl_mask: npt.NDArray[np.bool_] = getattr(config, f"{self.subset}_wl_mask")
 
+        likelihood_mask = (
+            self.data_mask & self.sn_mask & self.spec_mask & self.wl_mask
+        ).astype(bool)
+        bad = likelihood_mask & ~(
+            np.isfinite(self.data_amplitude)
+            & np.isfinite(self.data_sigma)
+            & (self.data_sigma > 0)
+        )
+        if bad.any():
+            msg = (
+                f"{int(bad.sum())} unmasked data points have a non-finite amplitude or "
+                "σ ≤ 0. Rebuild the data/sim step with the current version."
+            )
+            raise ValueError(msg)
+
         self.data_time[~self.spec_mask] = -HUGE
         self.data_amplitude[~self.data_mask] = -HUGE
         self.data_sigma[~self.data_mask] = -HUGE
@@ -344,33 +359,9 @@ class TFPosteriorModel(ks.Model):
             else sn_mask
         )
 
-        posterior_mask = (
-            input_mask
-            & input_sn_mask
-            & input_spec_mask
-            & input_wl_mask
-            # A spectral pixel with σ ≤ 0 is noiseless, so would pin the fit and add
-            # an unbounded -log σ to the likelihood. Photometric rows only carry σ
-            # at their effective-wavelength bin, so are left to `photometry`.
-            & ((input_spectra_mask & (input_sigma > 0)) | input_phot_mask)
-        )
-
-        # The decoder zeroes masked pixels, so a filter overlapping one gives a
-        # truncated model band flux, while the data's was integrated over the
-        # whole filter. Drop those photometric points rather than fit them biased.
-        # (n_sn, n_spec, n_filters)
-        filter_overlaps_mask = tf.math.reduce_any(
-            (input_throughput[..., :-1] > 0)
-            & tf.logical_not(input_mask & input_wl_mask)[..., None],
-            axis=-2,
-        )
-        # (n_sn, n_spec, n_wl)
-        biased_phot = input_phot_mask & tf.math.reduce_any(
-            (input_effective_wavelength[..., :-1] > 0)
-            & filter_overlaps_mask[..., None, :],
-            axis=-1,
-        )
-        posterior_mask &= tf.logical_not(biased_phot)
+        # The data and sim steps guarantee σ > 0 and finite values wherever `mask` is
+        # true, and only build photometric bands whose whole filter is valid
+        posterior_mask = input_mask & input_sn_mask & input_spec_mask & input_wl_mask
 
         mask_spec = tf.math.reduce_any(posterior_mask, axis=-1)
 
@@ -424,9 +415,11 @@ class TFPosteriorModel(ks.Model):
 
         # Create synthetic spectra from z-latents
         decoder_inputs = tf.concat((phase, zs), axis=-1)
+        # Decode over the whole valid wavelength range, so bands are integrated over
+        # their full filter. `posterior_mask` cuts the result down afterwards.
         synth_amp = self.pae.decoder(
             decoder_inputs,
-            mask=input_mask,
+            mask=input_wl_mask,
             sn_mask=input_sn_mask,
             spec_mask=input_spec_mask,
             wl_mask=input_wl_mask,
@@ -464,21 +457,17 @@ class TFPosteriorModel(ks.Model):
             if self.fractional_error
             else 1
         )
-        # `synth_scale * sigma_recon` is a coherent, wavelength-correlated SED-shape
-        # error, not independent per-pixel noise, so it must not be averaged down
-        # across a passband. Pass it to `photometry` as `sigma_correlated` and add the
-        # measurement error `input_sigma` in quadrature afterwards. `input_sigma` must
-        # not go through `photometry`: photometric rows already hold their band
-        # uncertainty at the effective-wavelength bin, and integrating it again shrinks
-        # it ~50x. For pure-spectrum rows the result is still
-        # `sqrt((synth_scale * sigma_recon)**2 + input_sigma**2)`.
+        # Model error, treated as independent per pixel and integrated through the
+        # filters like any other sigma. `input_sigma` must not go through
+        # `photometry`: photometric rows already hold their band uncertainty at the
+        # effective-wavelength bin, so it is added in quadrature afterwards.
         (
             synth_amp,
             synth_sigma,
         ) = photometry(
             tf.repeat(input_wavelength[None, ...], synth_amp.shape[0], axis=0),
             synth_amp,
-            tf.zeros_like(input_sigma),
+            synth_scale * sigma_recon,
             tf.repeat(input_throughput[None, ...], synth_amp.shape[0], axis=0),
             tf.repeat(
                 input_effective_wavelength[None, ...], synth_amp.shape[0], axis=0
@@ -487,7 +476,6 @@ class TFPosteriorModel(ks.Model):
             tf.repeat(input_phot_mask[None, ...], synth_amp.shape[0], axis=0),
             self.cached_amp,
             self.cached_sigma,
-            sigma_correlated=synth_scale * sigma_recon,
         )
         synth_sigma = tf.sqrt(tf.square(synth_sigma) + tf.square(input_sigma))
 
@@ -496,16 +484,11 @@ class TFPosteriorModel(ks.Model):
 
         # Set missing values to 1 for all times
         synth_sigma = tf.where(posterior_mask, synth_sigma, tf.ones_like(synth_sigma))
-        sigma_mask = synth_sigma > 0
-        synth_sigma = tf.where(sigma_mask, synth_sigma, tf.ones_like(synth_sigma))
 
         likelihood = tfd.Normal(loc=synth_amp, scale=synth_sigma)
 
-        # Set missing values to 0 for all times
-        synth_sigma = tf.where(sigma_mask, synth_sigma, tf.zeros_like(synth_sigma))
         amp = tf.where(posterior_mask, input_amp, tf.zeros_like(input_amp))
         log_likelihood_wl = likelihood.log_prob(amp)
-        log_likelihood_wl = tf.where(sigma_mask, log_likelihood_wl, 0)
 
         log_likelihood_spec_num = tf.reduce_sum(
             tf.where(
@@ -636,9 +619,7 @@ class TFPosteriorModel(ks.Model):
             spec/phot row has at least one unmasked wl point.
         """
         # Matches `posterior_mask` in `call`
-        mask = (self.data_mask & self.sn_mask & self.spec_mask & self.wl_mask) & (
-            (self.data_spectra_mask & (self.data_sigma > 0)) | self.data_phot_mask
-        )
+        mask = self.data_mask & self.sn_mask & self.spec_mask & self.wl_mask
         return tf.math.reduce_any(mask, axis=-1)
 
     def get_mask_sn(self) -> tf.Tensor:

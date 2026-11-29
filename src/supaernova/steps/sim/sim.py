@@ -22,7 +22,7 @@ from supaernova.steps.data import DataStep
 from supaernova.steps.pae.tf.photometry import photometry as tf_photometry
 from supaernova.steps.variants import Variant
 from supaernova.utils import resolve_path
-from supaernova.utils.photometry import Filter
+from supaernova.utils.photometry import Filter, band_validity, likelihood_mask
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -271,8 +271,7 @@ class Sim(Step[SimConfig]):
             effective_wavelength[..., i] = ef
 
         # Drop photometry off each filter's cadence by removing its effective
-        # wavelength bin, rather than its throughput: `photometry()` gives a
-        # zero-throughput filter sigma=1 at its effective wavelength.
+        # wavelength bin, rather than its throughput
         phot_cadence = {
             k.lower(): v for k, v in (self.options.phot_cadence or {}).items()
         }
@@ -283,34 +282,70 @@ class Sim(Step[SimConfig]):
                 keep = self.cadence_mask(phot_cadence[name], phot_offset.get(name, 0))
                 effective_wavelength[:, ~keep, :, i] = 0
 
+        # A band is kept only if every pixel its filter covers is valid, so the
+        # likelihood never sees a band the model can't integrate over fully. Pixels
+        # with no fitted noise (σ ≤ 0) are invalid.
+        pixel_valid = (
+            data["mask"].astype(bool)
+            & data["wl_mask"].astype(bool)
+            & np.isfinite(data["amplitude"])
+            & np.isfinite(data["sigma"])
+            & (data["sigma"] > 0)
+        )
+        band_ok = band_validity(
+            throughput,
+            effective_wavelength,
+            pixel_valid,
+            pixel_valid,
+            data["phot_mask"],
+            None,
+            wl,
+        )
+        # Padding epochs (no time) never held data, so aren't counted as dropped
+        real_row = data["mask"].astype(bool).any(axis=-1)
+        n_dropped = int(
+            (
+                (effective_wavelength[..., :-1].any(axis=-2) & ~band_ok)
+                & (data["phot_mask"].astype(bool) & real_row[..., None])
+            ).sum()
+        )
+        self.log.debug(
+            f"{n_dropped} photometric bands dropped as they touch invalid pixels"
+        )
+        effective_wavelength[..., :-1] *= band_ok[:, :, None, :]
+
+        spectrum_row = data["spectra_mask"].astype(bool)[..., 0]
+        if (spectrum_row & band_ok.any(axis=-1)).any():
+            self.log.error(
+                "A row can't be both a spectrum and photometry: its bands would add "
+                "to its spectrum at the effective wavelength"
+            )
+            msg = "Row is both a spectrum and photometry"
+            raise ValueError(msg)
+
+        # Rows with no kept band stop being photometry
+        data["phot_mask"] = (
+            data["phot_mask"].astype(bool) & band_ok.any(axis=-1)[..., None]
+        ).astype(data["phot_mask"].dtype)
+
         data["throughput"] = throughput
         data["effective_wavelength"] = effective_wavelength
 
-        # Mask out epochs with neither a spectrum nor any photometry (e.g. dropped by
-        # `spec_cadence` / `phot_cadence` / `n_spectra` / `n_phot`); otherwise they
-        # stay in `mask` with amplitude = sigma = 0.
-        has_phot = np.any(
-            effective_wavelength[..., : len(self.filters)], axis=(-2, -1)
-        )[..., None]
-        observed = data["spectra_mask"].astype(bool) | (
-            data["phot_mask"].astype(bool) & has_phot
-        )
-        data["mask"] &= observed
+        mask = likelihood_mask(spectrum_row, pixel_valid, effective_wavelength)
+        data["mask"] = mask
 
         amp, sigma = tf_photometry(
             data["wavelength"],
-            data["amplitude"],
-            data["sigma"],
+            np.where(pixel_valid, data["amplitude"], 0.0),
+            np.where(pixel_valid, data["sigma"], 0.0),
             data["throughput"],
             data["effective_wavelength"],
             data["spectra_mask"],
             data["phot_mask"],
         )
-        amp = amp.numpy()
-        sigma = sigma.numpy()
-        amp[~data["mask"]] = 0
-        data["amplitude"] = amp
-        data["sigma"] = sigma
+        # Nothing outside the mask is a datum
+        data["amplitude"] = np.where(mask, amp.numpy(), 0.0)
+        data["sigma"] = np.where(mask, sigma.numpy(), 1.0)
 
     @override
     def _has_run(self, *args: "Any", **kwargs: "Any") -> bool:
@@ -593,7 +628,7 @@ class Sim(Step[SimConfig]):
             & (synth_redshift >= self.min_redshift)
             & (synth_redshift <= self.max_redshift)
         )
-        data["laser_mask"] = synth_mask
+        data["laser_mask"] = np.zeros_like(synth_mask)
         data["mask"] = (
             synth_mask & data["sn_mask"] & data["spec_mask"] & data["wl_mask"]
         )
