@@ -45,6 +45,7 @@ class PAEStage(BaseConfig):
     patience: PositiveFloat | PositiveInt
     start_from_epoch: NonNegativeFloat | NonNegativeInt | None = None
     restore_best_weights: bool = False
+    val_smoothing: PositiveFloat | PositiveInt = 1
     debug: bool
     profile: bool
     learning_rate: PositiveFloat
@@ -246,6 +247,13 @@ class PAEConfig(BackendConfig):
     # starts from. With `validation_frac = 0` val_loss is the test set, so choosing the best
     # epoch selects on test data: that is why this is limited to the last stage.
     last_stage_restore_best: bool = True
+    # Early stopping and the best-weights restore watch the mean of val_loss over the last
+    # `val_smoothing` epochs instead of the raw per-epoch value. Noisy runs (e.g. dropout) have
+    # a raw minimum that is partly a lucky draw, so the best raw epoch is a poor checkpoint.
+    # A float is a fraction of the stage's planned epochs, an int an absolute number of epochs
+    # (TOML `100` vs `0.001`); 1 keeps the raw value. The checkpoint restored is the weights at
+    # the *end* of the best window.
+    val_smoothing: PositiveFloat | PositiveInt = 1
     loss_clip_delta: PositiveFloat = 25
 
     # Per stage, `<stage>_patience` and `<stage>_start_from_epoch` follow the same convention:

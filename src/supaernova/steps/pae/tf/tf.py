@@ -11,6 +11,56 @@ from tqdm.keras import TqdmCallback
 from supaernova._tf import HUGE, JIT_COMPILE, clear_session, ks, tf, tfp
 from supaernova.steps.pae.tf.photometry import photometry
 
+
+class SmoothedEarlyStopping(ks.callbacks.Callback):
+    """EarlyStopping on a running mean of val_loss.
+
+    Watches the mean of `val_loss` over the last `window` epochs from `start_from_epoch`
+    onwards, stops after `patience` epochs without improvement, and (optionally) restores the
+    weights from the end of the best window when training ends.
+    """
+
+    def __init__(
+        self,
+        window: int,
+        patience: int,
+        start_from_epoch: int,
+        restore_best_weights: bool,
+    ) -> None:
+        super().__init__()
+        self.window = max(1, window)
+        self.patience = patience
+        self.start_from_epoch = start_from_epoch
+        self.restore_best_weights = restore_best_weights
+        self.history: list[float] = []
+        self.best = float("inf")
+        self.best_epoch = -1
+        self.best_weights = None
+        self.wait = 0
+
+    @override
+    def on_epoch_end(self, epoch: int, logs: "dict[str, Any] | None" = None) -> None:
+        self.history.append(float((logs or {})["val_loss"]))
+        if epoch < self.start_from_epoch or len(self.history) < self.window:
+            return
+        smoothed = sum(self.history[-self.window :]) / self.window
+        if smoothed < self.best:
+            self.best = smoothed
+            self.best_epoch = epoch
+            self.wait = 0
+            if self.restore_best_weights:
+                self.best_weights = self.model.get_weights()
+        else:
+            self.wait += 1
+            if self.wait >= self.patience:
+                self.model.stop_training = True
+
+    @override
+    def on_train_end(self, logs: "dict[str, Any] | None" = None) -> None:
+        if self.restore_best_weights and self.best_weights is not None:
+            self.model.set_weights(self.best_weights)
+
+
 if TYPE_CHECKING:
     from collections.abc import Callable
     from logging import Logger
@@ -1422,17 +1472,28 @@ class TFPAEModel(ks.Model):
             start_from_epoch = patience
         elif isinstance(start_from_epoch, float):
             start_from_epoch = int(self.stage.epochs * start_from_epoch)
-        callbacks.extend(
-            [
+        smoothing = self.stage.val_smoothing
+        if isinstance(smoothing, float):
+            smoothing = int(self.stage.epochs * smoothing)
+        if smoothing > 1:
+            callbacks.append(
+                SmoothedEarlyStopping(
+                    window=smoothing,
+                    patience=patience,
+                    start_from_epoch=start_from_epoch,
+                    restore_best_weights=self.stage.restore_best_weights,
+                )
+            )
+        else:
+            callbacks.append(
                 ks.callbacks.EarlyStopping(
                     monitor="val_loss",
                     patience=patience,
                     mode="min",
                     start_from_epoch=start_from_epoch,
                     restore_best_weights=self.stage.restore_best_weights,
-                ),
-            ]
-        )
+                )
+            )
 
         # --- Backup & Restore ---
         # Backup checkpoints each epoch and restore if training got cancelled midway through
