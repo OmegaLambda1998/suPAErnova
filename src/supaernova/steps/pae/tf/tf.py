@@ -656,6 +656,8 @@ class TFPAEModel(ks.Model):
         self.loss_covariance_penalty: float = self.options.loss_covariance_penalty
         self.loss_decorrelate_all: bool = self.options.loss_decorrelate_all
         self.loss_decorrelate_dust: bool = self.options.loss_decorrelate_dust
+        self.loss_decorrelate_z: bool = self.options.loss_decorrelate_z
+        self.loss_covariance_deadzone: bool = self.options.loss_covariance_deadzone
 
         self.loss_clip_delta: float = self.options.loss_clip_delta
 
@@ -666,6 +668,9 @@ class TFPAEModel(ks.Model):
         self.resid_loss_tracker: ks.metrics.Metric = ks.metrics.Mean(name="loss_resid")
         self.delta_loss_tracker: ks.metrics.Metric = ks.metrics.Mean(name="loss_delta")
         self.cov_loss_tracker: ks.metrics.Metric = ks.metrics.Mean(name="loss_cov")
+        self.cov_excess_loss_tracker: ks.metrics.Metric = ks.metrics.Mean(
+            name="loss_cov_excess"
+        )
 
         self.val_loss_tracker: ks.metrics.Metric = ks.metrics.Mean(name="val_loss")
         self.val_pred_loss_tracker: ks.metrics.Metric = ks.metrics.Mean(
@@ -682,6 +687,9 @@ class TFPAEModel(ks.Model):
         )
         self.val_cov_loss_tracker: ks.metrics.Metric = ks.metrics.Mean(
             name="val_loss_cov"
+        )
+        self.val_cov_excess_loss_tracker: ks.metrics.Metric = ks.metrics.Mean(
+            name="val_loss_cov_excess"
         )
 
     @override
@@ -725,6 +733,7 @@ class TFPAEModel(ks.Model):
             metrics.append(self.delta_loss_tracker)
         if self.loss_covariance_penalty > 0:
             metrics.append(self.cov_loss_tracker)
+            metrics.append(self.cov_excess_loss_tracker)
         return metrics
 
     @property
@@ -745,6 +754,7 @@ class TFPAEModel(ks.Model):
             metrics.append(self.val_delta_loss_tracker)
         if self.loss_covariance_penalty > 0:
             metrics.append(self.val_cov_loss_tracker)
+            metrics.append(self.val_cov_excess_loss_tracker)
         return metrics
 
     @override
@@ -1077,20 +1087,72 @@ class TFPAEModel(ks.Model):
                         )
                     )
 
+                # `decorrelate[i, j]` = d_i: whether latent i is decorrelated from everything.
+                # A pair is exempt only if *neither* latent is (i.e. z-z, and ΔAᵥ-z when
+                # `loss_decorrelate_dust` is false), matching the legacy mask
                 decorrelate = tf.concat(decorrelate_latents, axis=0)
-                decorrelate *= tf.transpose(decorrelate)
-                cov_mask *= decorrelate
-
-            loss_cov = tf.reduce_sum(
-                tf.square(
-                    cov_mask * latents_cov_norm,
+                cov_mask *= 1.0 - (1.0 - decorrelate) * (
+                    1.0 - tf.transpose(decorrelate)
                 )
-            ) / tf.reduce_sum(cov_mask)
+
+                # z-z pairs are exempt above. Penalising them stops the z latents collapsing
+                # onto a line (r = ±1), which wastes latent dimensions
+                if self.loss_decorrelate_z:
+                    is_z = tf.concat(
+                        (
+                            *((tf.zeros(1),) if self.physical_latents else ()),
+                            tf.ones(self.n_z_latents),
+                            *((tf.zeros(2),) if self.physical_latents else ()),
+                        ),
+                        axis=0,
+                    )
+                    cov_mask = tf.maximum(
+                        cov_mask,
+                        (1.0 - tf.eye(cov_dim))
+                        * tf.expand_dims(is_z, -1)
+                        * tf.expand_dims(is_z, 0),
+                    )
+
+            # Only latents trained so far carry a signal. The rest are zero, so their
+            # correlations are zero, and counting them would dilute the loss (and make its
+            # scale depend on the stage)
+            active_latents = tf.cast(
+                tf.sequence_mask(self.encoder.stage_num, self.n_pae_latents),
+                tf.float32,
+            )
+            cov_mask *= tf.expand_dims(active_latents, -1) * tf.expand_dims(
+                active_latents, 0
+            )
+            n_cov_pairs = tf.maximum(tf.reduce_sum(cov_mask), 1.0)
+
+            # Uncorrelated latents from a finite sample still have <r²> ≈ 1 / (N - 1)
+            cov_floor = 1.0 / tf.maximum(n_unmasked_latents - 1.0, 1.0)
+
+            mean_r2 = (
+                tf.reduce_sum(tf.square(cov_mask * latents_cov_norm)) / n_cov_pairs
+            )
+            if self.loss_covariance_deadzone:
+                # Only penalise the correlation above what noise alone would give, so the
+                # encoder isn't pushed to fit r = 0 exactly on the training batch
+                loss_cov = (
+                    tf.reduce_sum(
+                        cov_mask
+                        * tf.maximum(tf.square(latents_cov_norm) - cov_floor, 0.0)
+                    )
+                    / n_cov_pairs
+                )
+            else:
+                loss_cov = mean_r2
 
             loss_covariance_penalty = self.loss_covariance_penalty * loss_cov
             loss_terms[self.cov_loss_tracker.name] = loss_covariance_penalty
 
+            # Logged (not optimised) so that val/train values can be read against that floor
+            cov_excess = self.loss_covariance_penalty * (mean_r2 - cov_floor)
+
         total_loss = tf.add_n(loss_terms.values())
+        if self.loss_covariance_penalty > 0:
+            loss_terms[self.cov_excess_loss_tracker.name] = cov_excess
         loss_terms[self.loss_tracker.name] = total_loss
 
         self._loss_terms = loss_terms
@@ -1353,13 +1415,21 @@ class TFPAEModel(ks.Model):
         patience = self.stage.patience
         if isinstance(patience, float):
             patience = int(self.stage.epochs * patience)
+        # Epoch from which val_loss is watched: None keeps the old behaviour of waiting
+        # `patience` epochs first (so a stage always runs for at least 2 * patience)
+        start_from_epoch = self.stage.start_from_epoch
+        if start_from_epoch is None:
+            start_from_epoch = patience
+        elif isinstance(start_from_epoch, float):
+            start_from_epoch = int(self.stage.epochs * start_from_epoch)
         callbacks.extend(
             [
                 ks.callbacks.EarlyStopping(
                     monitor="val_loss",
                     patience=patience,
                     mode="min",
-                    start_from_epoch=patience,
+                    start_from_epoch=start_from_epoch,
+                    restore_best_weights=self.stage.restore_best_weights,
                 ),
             ]
         )
@@ -1806,13 +1876,24 @@ class TFPAEModel(ks.Model):
             n_total = tf.shape(unmasked_spectra)[-1]
 
             # how many spectra to mask (int32), shape [batch]
+            # `mask_fraction` of each SN's *real* spectra, always keeping at least one
+            n_real = tf.reshape(n_unmasked_spectra_per_sn, [-1])
             n_spectra_to_mask = tf.cast(
-                tf.reshape(n_unmasked_spectra_per_sn, [-1]), tf.int32
+                tf.math.floor(self.mask_fraction * tf.cast(n_real, tf.float32)),
+                tf.int32,
+            )
+            n_spectra_to_mask = tf.minimum(
+                n_spectra_to_mask, tf.maximum(tf.cast(n_real, tf.int32) - 1, 0)
             )  # shape [batch]
 
             # 1) Generate batched random priorities and get a batched permutation:
             #    priorities: [batch, n_total]
+            #    Padded/already-masked slots get priority 2 (> any uniform draw), so
+            #    they sort last and only real spectra are ever picked for masking
             priorities = self.rng.uniform([batch, n_total], dtype=tf.float32)
+            priorities = tf.where(
+                unmasked_spectra, priorities, 2.0 * tf.ones_like(priorities)
+            )
 
             # shuffled_inds: for each row, gives a permutation of original indices in shuffled order.
             shuffled_inds = tf.argsort(priorities, axis=1, direction="ASCENDING")

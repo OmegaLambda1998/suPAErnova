@@ -11,6 +11,7 @@ from pydantic import (
     AfterValidator,
     Field,
     NonNegativeFloat,
+    NonNegativeInt,
     PositiveFloat,
     PositiveInt,
     field_validator,
@@ -42,6 +43,8 @@ class PAEStage(BaseConfig):
     fname: str
     epochs: PositiveInt
     patience: PositiveFloat | PositiveInt
+    start_from_epoch: NonNegativeFloat | NonNegativeInt | None = None
+    restore_best_weights: bool = False
     debug: bool
     profile: bool
     learning_rate: PositiveFloat
@@ -232,11 +235,27 @@ class PAEConfig(BackendConfig):
     loss_delta_p_penalty: NonNegativeFloat = 0
     loss_covariance_penalty: NonNegativeFloat = 50000
     loss_decorrelate_all: bool = True
-    loss_decorrelate_dust: bool = True
+    # Only read if `loss_decorrelate_all` is false (then z-z pairs are exempt by default)
+    loss_decorrelate_dust: bool = True  # Penalise ΔAᵥ-z pairs
+    loss_decorrelate_z: bool = False  # Penalise z-z pairs
+    # Only penalise the part of each squared correlation above the finite-sample
+    # floor 1 / (N - 1), instead of pushing every r to exactly zero
+    loss_covariance_deadzone: bool = False
+    # If the *last* stage stops early, keep its best (lowest val_loss) weights instead of the
+    # final epoch's. Earlier stages always keep their final epoch, which the next stage then
+    # starts from. With `validation_frac = 0` val_loss is the test set, so choosing the best
+    # epoch selects on test data: that is why this is limited to the last stage.
+    last_stage_restore_best: bool = True
     loss_clip_delta: PositiveFloat = 25
 
+    # Per stage, `<stage>_patience` and `<stage>_start_from_epoch` follow the same convention:
+    # a float is a fraction of the stage's epochs, an int is an absolute number of epochs.
+    # Early stopping only watches val_loss from `start_from_epoch` onwards, then stops after
+    # `patience` epochs without improvement. None means `start_from_epoch = patience`
+    # (a stage then runs for at least 2 * patience). 0 allows stopping from the first epoch.
     delta_av_epochs: PositiveInt = 1000
     delta_av_patience: PositiveFloat | PositiveInt = 0.5  # Run for 100%
+    delta_av_start_from_epoch: NonNegativeFloat | NonNegativeInt | None = None
     delta_av_lr: PositiveFloat = 0.005
     delta_av_lr_decay_steps: PositiveInt | PositiveFloat = 1.0
     delta_av_lr_decay_rate: PositiveFloat = 0.1
@@ -244,6 +263,7 @@ class PAEConfig(BackendConfig):
 
     zs_epochs: PositiveInt = 2000
     zs_patience: PositiveFloat | PositiveInt = 0.5  # Run for 100%
+    zs_start_from_epoch: NonNegativeFloat | NonNegativeInt | None = None
     zs_lr: PositiveFloat = 0.005
     zs_lr_decay_steps: PositiveInt | PositiveFloat = 1.0
     zs_lr_decay_rate: PositiveFloat = 0.1
@@ -251,13 +271,15 @@ class PAEConfig(BackendConfig):
 
     delta_m_epochs: PositiveInt = 5000
     delta_m_patience: PositiveFloat | PositiveInt = 0.5  # Run for 100%
+    delta_m_start_from_epoch: NonNegativeFloat | NonNegativeInt | None = None
     delta_m_lr: PositiveFloat = 0.005
     delta_m_lr_decay_steps: PositiveInt | PositiveFloat = 1.0
     delta_m_lr_decay_rate: PositiveFloat = 0.1
     delta_m_lr_weight_decay_rate: PositiveFloat = 0.0001
 
     delta_p_epochs: PositiveInt = 100000
-    delta_p_patience: PositiveFloat | PositiveInt = 0.05  # Run for 10%
+    delta_p_patience: PositiveFloat | PositiveInt = 0.05  # Stop after 5% idle epochs
+    delta_p_start_from_epoch: NonNegativeFloat | NonNegativeInt | None = 0
     delta_p_lr: PositiveFloat = 0.001
     delta_p_lr_decay_steps: PositiveInt | PositiveFloat = 0.1
     delta_p_lr_decay_rate: PositiveFloat = 0.1
@@ -265,6 +287,7 @@ class PAEConfig(BackendConfig):
 
     final_epochs: PositiveFloat = 15000
     final_patience: PositiveFloat | PositiveInt = 0.5  # Run for 100%
+    final_start_from_epoch: NonNegativeFloat | NonNegativeInt | None = None
     final_lr: PositiveFloat = 0.005
     final_lr_decay_steps: PositiveInt | PositiveFloat = 0.025
     final_lr_decay_rate: PositiveFloat = 0.95

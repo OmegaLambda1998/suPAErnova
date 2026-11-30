@@ -340,6 +340,7 @@ class PAE(ModelStep[PAEConfig]):
                 "fname": "delta_av",
                 "epochs": self.options.delta_av_epochs,
                 "patience": self.options.delta_av_patience,
+                "start_from_epoch": self.options.delta_av_start_from_epoch,
                 "learning_rate": self.options.delta_av_lr,
                 "learning_rate_decay_steps": delta_av_decay_steps,
                 "learning_rate_decay_rate": self.options.delta_av_lr_decay_rate,
@@ -361,6 +362,7 @@ class PAE(ModelStep[PAEConfig]):
                     "fname": f"z{i + 1}",
                     "epochs": self.options.zs_epochs,
                     "patience": self.options.zs_patience,
+                    "start_from_epoch": self.options.zs_start_from_epoch,
                     "learning_rate": self.options.zs_lr,
                     "learning_rate_decay_steps": zs_decay_steps,
                     "learning_rate_decay_rate": self.options.zs_lr_decay_rate,
@@ -386,6 +388,7 @@ class PAE(ModelStep[PAEConfig]):
                 "fname": "delta_m",
                 "epochs": self.options.delta_m_epochs,
                 "patience": self.options.delta_m_patience,
+                "start_from_epoch": self.options.delta_m_start_from_epoch,
                 "learning_rate": self.options.delta_m_lr,
                 "learning_rate_decay_steps": delta_m_decay_steps,
                 "learning_rate_decay_rate": self.options.delta_m_lr_decay_rate,
@@ -405,6 +408,7 @@ class PAE(ModelStep[PAEConfig]):
                 "fname": "delta_p",
                 "epochs": self.options.delta_p_epochs,
                 "patience": self.options.delta_p_patience,
+                "start_from_epoch": self.options.delta_p_start_from_epoch,
                 "learning_rate": self.options.delta_p_lr,
                 "learning_rate_decay_steps": delta_p_decay_steps,
                 "learning_rate_decay_rate": self.options.delta_p_lr_decay_rate,
@@ -424,6 +428,7 @@ class PAE(ModelStep[PAEConfig]):
                 "fname": "final",
                 "epochs": self.options.final_epochs,
                 "patience": self.options.final_patience,
+                "start_from_epoch": self.options.final_start_from_epoch,
                 "learning_rate": self.options.final_lr,
                 "learning_rate_decay_steps": final_decay_steps,
                 "learning_rate_decay_rate": self.options.final_lr_decay_rate,
@@ -444,6 +449,11 @@ class PAE(ModelStep[PAEConfig]):
 
         if not self.seperate_latent_training:
             self.run_stages = [self.stage_final]
+
+        # Only the last stage restores its best weights (see `last_stage_restore_best`)
+        for stage in self.run_stages:
+            stage.restore_best_weights = False
+        self.run_stages[-1].restore_best_weights = self.options.last_stage_restore_best
 
     @override
     def _has_run(self, *args: "Any", **kwargs: "Any") -> bool:
