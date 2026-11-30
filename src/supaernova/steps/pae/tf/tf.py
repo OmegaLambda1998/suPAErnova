@@ -26,14 +26,19 @@ class SmoothedEarlyStopping(ks.callbacks.Callback):
         patience: int,
         start_from_epoch: int,
         restore_best_weights: bool,
+        sigma: float = 0.0,
     ) -> None:
         super().__init__()
+        self.sigma = sigma
         self.window = max(1, window)
         self.patience = patience
         self.start_from_epoch = start_from_epoch
         self.restore_best_weights = restore_best_weights
         self.history: list[float] = []
-        self.best = float("inf")
+        self.best = float("inf")  # lowest window mean (its weights are restored)
+        # Window mean / variance of the last window that counted as an improvement
+        self.ref_mean = float("inf")
+        self.ref_var = 0.0
         self.best_epoch = -1
         self.best_weights = None
         self.wait = 0
@@ -43,13 +48,20 @@ class SmoothedEarlyStopping(ks.callbacks.Callback):
         self.history.append(float((logs or {})["val_loss"]))
         if epoch < self.start_from_epoch or len(self.history) < self.window:
             return
-        smoothed = sum(self.history[-self.window :]) / self.window
+        win = self.history[-self.window :]
+        smoothed = sum(win) / self.window
+        var = sum((x - smoothed) ** 2 for x in win) / max(1, self.window - 1)
         if smoothed < self.best:
             self.best = smoothed
             self.best_epoch = epoch
-            self.wait = 0
             if self.restore_best_weights:
                 self.best_weights = self.model.get_weights()
+        # Patience only resets on a decrease beyond the noise of the two window means
+        se = ((var + self.ref_var) / self.window) ** 0.5
+        if smoothed < self.ref_mean - self.sigma * se:
+            self.ref_mean = smoothed
+            self.ref_var = var
+            self.wait = 0
         else:
             self.wait += 1
             if self.wait >= self.patience:
@@ -1482,6 +1494,7 @@ class TFPAEModel(ks.Model):
                     patience=patience,
                     start_from_epoch=start_from_epoch,
                     restore_best_weights=self.stage.restore_best_weights,
+                    sigma=self.stage.val_smoothing_sigma,
                 )
             )
         else:

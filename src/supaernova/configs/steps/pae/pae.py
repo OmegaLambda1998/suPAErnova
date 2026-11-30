@@ -46,6 +46,7 @@ class PAEStage(BaseConfig):
     start_from_epoch: NonNegativeFloat | NonNegativeInt | None = None
     restore_best_weights: bool = False
     val_smoothing: PositiveFloat | PositiveInt = 1
+    val_smoothing_sigma: NonNegativeFloat = 1.0
     debug: bool
     profile: bool
     learning_rate: PositiveFloat
@@ -254,6 +255,12 @@ class PAEConfig(BackendConfig):
     # (TOML `100` vs `0.001`); 1 keeps the raw value. The checkpoint restored is the weights at
     # the *end* of the best window.
     val_smoothing: PositiveFloat | PositiveInt = 1
+    # A window only counts as an improvement (resetting patience) if its mean beats the last
+    # counted one by more than `val_smoothing_sigma` standard errors of the difference,
+    # sqrt(s1^2 / w + s2^2 / w), with s the std of each window's raw val_loss. Without this any
+    # decrease, even floating-point noise, extends the stage. The weights restored are those of
+    # the lowest window mean. 0 counts any decrease.
+    val_smoothing_sigma: NonNegativeFloat = 1.0
     loss_clip_delta: PositiveFloat = 25
 
     # Per stage, `<stage>_patience` and `<stage>_start_from_epoch` follow the same convention:
