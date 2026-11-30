@@ -47,6 +47,7 @@ class PAEStage(BaseConfig):
     restore_best_weights: bool = False
     val_smoothing: PositiveFloat | PositiveInt = 1
     val_smoothing_sigma: NonNegativeFloat = 1.0
+    val_smoothing_min_delta: NonNegativeFloat = 0.0
     debug: bool
     profile: bool
     learning_rate: PositiveFloat
@@ -261,6 +262,10 @@ class PAEConfig(BackendConfig):
     # decrease, even floating-point noise, extends the stage. The weights restored are those of
     # the lowest window mean. 0 counts any decrease.
     val_smoothing_sigma: NonNegativeFloat = 1.0
+    # Also require the improvement to exceed `val_smoothing_min_delta` times the last counted
+    # window mean (0.001 = 0.1%). The std-based test above shrinks as the learning rate decays
+    # (the raw val_loss gets very smooth), so a slow downward drift keeps resetting patience.
+    val_smoothing_min_delta: NonNegativeFloat = 0.0
     loss_clip_delta: PositiveFloat = 25
 
     # Per stage, `<stage>_patience` and `<stage>_start_from_epoch` follow the same convention:

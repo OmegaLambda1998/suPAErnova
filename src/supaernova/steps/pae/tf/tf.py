@@ -27,9 +27,11 @@ class SmoothedEarlyStopping(ks.callbacks.Callback):
         start_from_epoch: int,
         restore_best_weights: bool,
         sigma: float = 0.0,
+        min_delta: float = 0.0,
     ) -> None:
         super().__init__()
         self.sigma = sigma
+        self.min_delta = min_delta
         self.window = max(1, window)
         self.patience = patience
         self.start_from_epoch = start_from_epoch
@@ -57,8 +59,10 @@ class SmoothedEarlyStopping(ks.callbacks.Callback):
             if self.restore_best_weights:
                 self.best_weights = self.model.get_weights()
         # Patience only resets on a decrease beyond the noise of the two window means
+        # (and, if set, by more than a fraction of the last counted mean)
         se = ((var + self.ref_var) / self.window) ** 0.5
-        if smoothed < self.ref_mean - self.sigma * se:
+        threshold = max(self.sigma * se, self.min_delta * abs(self.ref_mean))
+        if self.ref_mean == float("inf") or smoothed < self.ref_mean - threshold:
             self.ref_mean = smoothed
             self.ref_var = var
             self.wait = 0
@@ -1495,6 +1499,7 @@ class TFPAEModel(ks.Model):
                     start_from_epoch=start_from_epoch,
                     restore_best_weights=self.stage.restore_best_weights,
                     sigma=self.stage.val_smoothing_sigma,
+                    min_delta=self.stage.val_smoothing_min_delta,
                 )
             )
         else:

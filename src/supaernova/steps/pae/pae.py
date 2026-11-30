@@ -455,6 +455,7 @@ class PAE(ModelStep[PAEConfig]):
             stage.restore_best_weights = False
             stage.val_smoothing = self.options.val_smoothing
             stage.val_smoothing_sigma = self.options.val_smoothing_sigma
+            stage.val_smoothing_min_delta = self.options.val_smoothing_min_delta
         self.run_stages[-1].restore_best_weights = self.options.last_stage_restore_best
 
     @override
