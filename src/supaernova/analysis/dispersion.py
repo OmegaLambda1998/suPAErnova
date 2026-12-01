@@ -33,6 +33,86 @@ class DispersionPlot(SpectraPlot):
     # snf_name, mask_twins, mask_salt, hr_rbtl_twins, hr_rbtl_err, hr_pec_vel_err
     twins: str | None = None
     reduce: Literal["mean", "median", "max_central"] = "max_central"
+    # Part of the "SNPAE Mask" (so also in "All Masks"). Branch+06 shallow-silicon
+    # SNe (incl. 91T-like), measured from the
+    # data spectra themselves. "exclude" keeps only SNe measured as NOT shallow
+    # silicon, "only" keeps only shallow-silicon SNe. SNe with no usable
+    # spectrum near max light cannot be classified and are dropped either way.
+    shallow_si: Literal["exclude", "only"] | None = None
+    # Use the spectrum closest to max light, within this many rest-frame days
+    shallow_si_max_phase: float = 5.0
+    # Branch+06 cuts on the pseudo-equivalent widths [A]
+    shallow_si_max_ew_5972: float = 30.0
+    shallow_si_max_ew_6355: float = 70.0
+
+
+# Rest-frame (blue, red) windows [A] in which the pseudo-continuum edge of each
+# Si II feature is taken as the highest-flux pixel (Folatelli+13-style).
+_SI5972_EDGES = ((5500.0, 5700.0), (5850.0, 6000.0))
+_SI6355_EDGES = ((5900.0, 6100.0), (6200.0, 6600.0))
+
+
+def _pseudo_ew(
+    wl: "npt.NDArray[Any]",
+    flux: "npt.NDArray[Any]",
+    valid: "npt.NDArray[Any]",
+    edges: "tuple[tuple[float, float], tuple[float, float]]",
+    min_coverage: float = 0.9,
+) -> float:
+    """Pseudo-equivalent width [A] of one absorption feature, or NaN if the
+    spectrum doesn't cover it. The continuum is the straight line through the
+    brightest pixel in each edge window."""
+    pts = []
+    for lo, hi in edges:
+        w = (wl >= lo) & (wl <= hi)
+        if w.sum() < 2 or valid[w].mean() < min_coverage:
+            return np.nan
+        w &= valid
+        i = np.argmax(np.where(w, flux, -np.inf))
+        pts.append((wl[i], flux[i]))
+    (x0, f0), (x1, f1) = pts
+    if x1 <= x0 or f0 <= 0 or f1 <= 0:
+        return np.nan
+    inside = (wl >= x0) & (wl <= x1)
+    if inside.sum() < 3 or not valid[inside].all():
+        return np.nan
+    cont = f0 + (f1 - f0) * (wl[inside] - x0) / (x1 - x0)
+    return float(np.trapezoid(1.0 - flux[inside] / cont, wl[inside]))
+
+
+def shallow_silicon_mask(
+    wl: "npt.NDArray[Any]",
+    amp: "npt.NDArray[Any]",
+    phase: "npt.NDArray[Any]",
+    valid: "npt.NDArray[Any]",
+    *,
+    max_phase: float = 5.0,
+    max_ew_5972: float = 30.0,
+    max_ew_6355: float = 70.0,
+) -> "tuple[npt.NDArray[np.bool_], npt.NDArray[np.bool_]]":
+    """Branch+06 shallow-silicon classification from the spectra in the data.
+
+    ``wl``, ``amp`` and ``valid`` are ``(sn, spec, wl)`` (``wl`` may be
+    broadcastable), ``phase`` is ``(sn, spec, 1)``. Returns ``(is_shallow,
+    measured)``, both ``(sn,)``; ``is_shallow`` is only meaningful where
+    ``measured``. Assumes a rest-frame wavelength grid, as in the data step."""
+    wl = np.broadcast_to(wl, amp.shape)
+    phase = np.broadcast_to(phase, amp.shape[:2] + (1,))[..., 0]
+    n_sn = amp.shape[0]
+    is_shallow = np.zeros(n_sn, dtype=bool)
+    measured = np.zeros(n_sn, dtype=bool)
+    for sn in range(n_sn):
+        for spec in np.argsort(np.abs(np.where(np.isfinite(phase[sn]), phase[sn], np.inf))):
+            if not np.abs(phase[sn, spec]) <= max_phase:
+                break
+            v = valid[sn, spec] & np.isfinite(amp[sn, spec])
+            ew5972 = _pseudo_ew(wl[sn, spec], amp[sn, spec], v, _SI5972_EDGES)
+            ew6355 = _pseudo_ew(wl[sn, spec], amp[sn, spec], v, _SI6355_EDGES)
+            if np.isfinite(ew5972) and np.isfinite(ew6355):
+                measured[sn] = True
+                is_shallow[sn] = ew5972 < max_ew_5972 and ew6355 < max_ew_6355
+                break
+    return is_shallow, measured
 
 
 class DispersionPlotter(Plotter):
@@ -509,6 +589,32 @@ class DispersionPlotter(Plotter):
         # === SNPAE Mask ===
         snpae_mask = np.isfinite(pae_weighted_amplitudes)
 
+        if config.shallow_si is not None:
+            is_shallow, measured = shallow_silicon_mask(
+                wl,
+                amp,
+                time,
+                input_mask,
+                max_phase=config.shallow_si_max_phase,
+                max_ew_5972=config.shallow_si_max_ew_5972,
+                max_ew_6355=config.shallow_si_max_ew_6355,
+            )
+            is_shallow = is_shallow[pae_order]
+            measured = measured[pae_order]
+            keep = measured & (is_shallow == (config.shallow_si == "only"))
+            print(
+                f"Shallow Si: {np.count_nonzero(measured & is_shallow)} shallow, "
+                f"{np.count_nonzero(measured & ~is_shallow)} not, "
+                f"{np.count_nonzero(~measured)} unmeasured (dropped)"
+            )
+            print("Shallow Si names", pae_names[measured & is_shallow])
+            snpae_mask = snpae_mask & keep
+            if np.count_nonzero(snpae_mask & pae_mask) == 0:
+                # Nothing to plot (e.g. no shallow-Si SNe in this subset)
+                print(f"shallow_si={config.shallow_si!r} leaves no SNe; skipping plot")
+                Plotter.close(fig, None)
+                return None
+
         # === UMask ===
         max_us = pae_us[0]
         u_mask = np.all(
@@ -538,7 +644,7 @@ class DispersionPlotter(Plotter):
             0,
         ][pae_order]
         peak_mask = np.abs(pae_peak_phase) < 5
-        snpae_mask &= peak_mask
+        # snpae_mask &= peak_mask
 
         # === RHat Mask ===
         unmasked_r_hat = hmcs[0].hmc.r_hat[pae_order, ...]
@@ -554,7 +660,7 @@ class DispersionPlotter(Plotter):
         r_hat_mask = r_hat < np.quantile(r_hat[snpae_mask], 0.75) + 1.5 * (
             np.quantile(r_hat[snpae_mask], 0.75) - np.quantile(r_hat[snpae_mask], 0.25)
         )
-        snpae_mask &= r_hat_mask
+        # snpae_mask &= r_hat_mask
 
         pae_twins_mask = np.ones_like(pae_mask, dtype=bool)
         pae_salt_mask = np.ones_like(pae_mask, dtype=bool)

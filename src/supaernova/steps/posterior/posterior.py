@@ -2525,7 +2525,14 @@ class Posterior(ModelStep[PosteriorConfig]):
                         statistics["twins_mask"] = stats[2]
                     if stats[3] is not None:
                         statistics["salt_mask"] = stats[3]
-                    with (o.savepath / "stats.json").open("w") as io:
+                    # Shallow-Si cut variants get their own file so they never
+                    # overwrite the unmasked stats.json
+                    stats_name = (
+                        "stats.json"
+                        if o.shallow_si is None
+                        else f"stats_{o.name}.json"
+                    )
+                    with (o.savepath / stats_name).open("w") as io:
                         json.dump(statistics, io)
 
     @override
