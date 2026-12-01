@@ -59,6 +59,12 @@ class TFPAEEncoder(ks.layers.Layer):
         self.stage_num: tf.Variable = tf.Variable(
             tf.constant(-1, dtype=tf.int64), trainable=False, name="PAEEStageNum"
         )
+        # Position of each (storage-ordered) latent in the training order: stage k trains
+        # the latents with rank < k. A constant, not a Variable, so checkpoints are unchanged.
+        self.latent_rank: tf.Tensor = tf.constant(
+            [options.latent_order.index(i) for i in range(self.n_pae_latents)],
+            dtype=tf.int64,
+        )
         self.moving_means: tf.Variable = tf.Variable(
             tf.zeros(self.n_pae_latents), trainable=False, name="PAEEMovingMeans"
         )
@@ -212,13 +218,11 @@ class TFPAEEncoder(ks.layers.Layer):
         n_unmasked_sn = tf.math.count_nonzero(mask_sn[:, 0], dtype=tf.float32)
 
         # Determine which latents to keep
-        # The latents are ordered by training stage
-        # ΔAᵥ -> zs -> ΔM  -> Δp
+        # Latents are stored as ΔAᵥ -> zs -> ΔM -> Δp, and trained in that order unless
+        # `delta_p_first` (then ... -> zs -> Δp -> ΔM); `latent_rank` is the training position
         # Note that this differs from the order used in the legacy SuPAErnova code:
         # Δp -> ΔM  -> ΔAᵥ -> zs
-        latent_mask = tf.sequence_mask(
-            self.stage_num, self.n_pae_latents, dtype=tf.bool
-        )
+        latent_mask = self.latent_rank < self.stage_num
 
         # === Run Encoder ===
         # Create initial input layer
@@ -1117,8 +1121,7 @@ class TFPAEModel(ks.Model):
             # correlations are zero, and counting them would dilute the loss (and make its
             # scale depend on the stage)
             active_latents = tf.cast(
-                tf.sequence_mask(self.encoder.stage_num, self.n_pae_latents),
-                tf.float32,
+                self.encoder.latent_rank < self.encoder.stage_num, tf.float32
             )
             cov_mask *= tf.expand_dims(active_latents, -1) * tf.expand_dims(
                 active_latents, 0
@@ -1788,9 +1791,10 @@ class TFPAEModel(ks.Model):
         if reset_weights:
             weights = self.encoder.encode_output_layer.get_weights()[0]
             # Set the weights of the newly introduced latent parameter to effectively 0
-            weights[:, self.stage.prev_stage : self.stage.stage] = (
-                init_weights[:, self.stage.prev_stage : self.stage.stage] / 100
+            new = list(
+                self.options.latent_order[self.stage.prev_stage : self.stage.stage]
             )
+            weights[:, new] = init_weights[:, new] / 100
             self.encoder.encode_output_layer.set_weights([weights])
 
         if self.physical_latents:

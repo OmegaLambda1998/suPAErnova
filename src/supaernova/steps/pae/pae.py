@@ -377,13 +377,17 @@ class PAE(ModelStep[PAEConfig]):
             self.stage_zs[0].prev_stage = 1
             self.stage_zs[0].name = "zs"
 
+        # Δp is trained before ΔM if `delta_p_first`; the latent storage order is unchanged
+        dp_first = int(self.options.delta_p_first)
+        self.latent_order: tuple[int, ...] = self.options.latent_order
+
         delta_m_decay_steps = self.options.delta_m_lr_decay_steps
         if isinstance(delta_m_decay_steps, float):
             delta_m_decay_steps = int(delta_m_decay_steps * self.options.delta_m_epochs)
         self.stage_delta_m = PAEStage.model_validate(
             {
-                "stage": z0 + self.n_z_latents,
-                "prev_stage": z0 + self.n_z_latents - 1,
+                "stage": z0 + self.n_z_latents + dp_first,
+                "prev_stage": z0 + self.n_z_latents + dp_first - 1,
                 "name": "Δℳ",
                 "fname": "delta_m",
                 "epochs": self.options.delta_m_epochs,
@@ -402,8 +406,8 @@ class PAE(ModelStep[PAEConfig]):
             delta_p_decay_steps = int(delta_p_decay_steps * self.options.delta_p_epochs)
         self.stage_delta_p = PAEStage.model_validate(
             {
-                "stage": z0 + self.n_z_latents + 1,
-                "prev_stage": z0 + self.n_z_latents,
+                "stage": z0 + self.n_z_latents + 1 - dp_first,
+                "prev_stage": z0 + self.n_z_latents - dp_first,
                 "name": "Δp",
                 "fname": "delta_p",
                 "epochs": self.options.delta_p_epochs,
@@ -441,8 +445,11 @@ class PAE(ModelStep[PAEConfig]):
             self.run_stages = [
                 self.stage_delta_av,
                 *self.stage_zs,
-                self.stage_delta_m,
-                self.stage_delta_p,
+                *(
+                    (self.stage_delta_p, self.stage_delta_m)
+                    if self.options.delta_p_first
+                    else (self.stage_delta_m, self.stage_delta_p)
+                ),
             ]
         else:
             self.run_stages = self.stage_zs
@@ -952,10 +959,12 @@ class PAE(ModelStep[PAEConfig]):
                     output_amp,
                 )
 
-                stage_labels = {i: labels[i] for i in range(stage.stage)}
+                # The latents switched on by this stage, in storage order
+                active = sorted(self.latent_order[: stage.stage])
+                stage_labels = {j: labels[i] for j, i in enumerate(active)}
 
-                def stage_chains(mask_sn):
-                    return latents[:, : stage.stage][mask_sn]
+                def stage_chains(mask_sn, active=active):
+                    return latents[:, active][mask_sn]
 
                 self._plot_latents(
                     dt,
@@ -983,7 +992,9 @@ class PAE(ModelStep[PAEConfig]):
 
             if self.analysis.plot_latents is not None:
                 dt_labels = {
-                    stage.name: {i: labels[i] for i in range(stage.stage)}
+                    stage.name: {
+                        i: labels[i] for i in sorted(self.latent_order[: stage.stage])
+                    }
                     for stage in self.run_stages
                 }
 

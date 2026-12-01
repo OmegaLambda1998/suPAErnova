@@ -200,6 +200,12 @@ class PAEConfig(BackendConfig):
     batch_normalisation: bool = False
     dropout: Annotated[float, Field(ge=0, le=1)] = 0
     save_best: bool = False
+    # Train Δp before ΔM (stages ... zs -> Δp -> ΔM instead of ... zs -> ΔM -> Δp). Latents are
+    # still stored in the order ΔAᵥ, zs, ΔM, Δp; only the order in which they are switched on
+    # changes (see `latent_order`). Each stage keeps its schedule: the stage that now comes
+    # fifth uses the `delta_p_*` settings and the sixth the `delta_m_*` ones, so a swapped run
+    # must also swap the schedules in its config.
+    delta_p_first: bool = False
 
     min_redshift: float | None = None
     max_redshift: float | None = None
@@ -341,6 +347,15 @@ class PAEConfig(BackendConfig):
             self._raise(err)
         return self
 
+    @model_validator(mode="after")
+    def _validate_delta_p_first(self):
+        if self.delta_p_first and not (
+            self.physical_latents and self.seperate_latent_training
+        ):
+            err = "`delta_p_first` needs `physical_latents` and `seperate_latent_training`"
+            self._raise(err)
+        return self
+
     # === Field Validators ===
     # --- Before ---
     @field_validator("encode_dims", mode="before")
@@ -358,6 +373,19 @@ class PAEConfig(BackendConfig):
 
     # --- After ---
     # === Instance Methods ===
+    @property
+    def latent_order(self) -> tuple[int, ...]:
+        """Storage index of the latent switched on at each training stage.
+
+        Latents are stored as ΔAᵥ, z1..zn, ΔM, Δp. Training stage k activates
+        ``latent_order[:k]``. Identity unless `delta_p_first`, which swaps ΔM and Δp.
+        """
+        n = self.n_z_latents + (3 if self.physical_latents else 0)
+        order = list(range(n))
+        if self.delta_p_first and self.physical_latents:
+            order[-2], order[-1] = order[-1], order[-2]
+        return tuple(order)
+
     # === Static Methods ===
 
 
