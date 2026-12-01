@@ -45,9 +45,6 @@ class PAEStage(BaseConfig):
     patience: PositiveFloat | PositiveInt
     start_from_epoch: NonNegativeFloat | NonNegativeInt | None = None
     restore_best_weights: bool = False
-    val_smoothing: PositiveFloat | PositiveInt = 1
-    val_smoothing_sigma: NonNegativeFloat = 1.0
-    val_smoothing_min_delta: NonNegativeFloat = 0.0
     debug: bool
     profile: bool
     learning_rate: PositiveFloat
@@ -249,23 +246,6 @@ class PAEConfig(BackendConfig):
     # starts from. With `validation_frac = 0` val_loss is the test set, so choosing the best
     # epoch selects on test data: that is why this is limited to the last stage.
     last_stage_restore_best: bool = True
-    # Early stopping and the best-weights restore watch the mean of val_loss over the last
-    # `val_smoothing` epochs instead of the raw per-epoch value. Noisy runs (e.g. dropout) have
-    # a raw minimum that is partly a lucky draw, so the best raw epoch is a poor checkpoint.
-    # A float is a fraction of the stage's planned epochs, an int an absolute number of epochs
-    # (TOML `100` vs `0.001`); 1 keeps the raw value. The checkpoint restored is the weights at
-    # the *end* of the best window.
-    val_smoothing: PositiveFloat | PositiveInt = 1
-    # A window only counts as an improvement (resetting patience) if its mean beats the last
-    # counted one by more than `val_smoothing_sigma` standard errors of the difference,
-    # sqrt(s1^2 / w + s2^2 / w), with s the std of each window's raw val_loss. Without this any
-    # decrease, even floating-point noise, extends the stage. The weights restored are those of
-    # the lowest window mean. 0 counts any decrease.
-    val_smoothing_sigma: NonNegativeFloat = 1.0
-    # Also require the improvement to exceed `val_smoothing_min_delta` times the last counted
-    # window mean (0.001 = 0.1%). The std-based test above shrinks as the learning rate decays
-    # (the raw val_loss gets very smooth), so a slow downward drift keeps resetting patience.
-    val_smoothing_min_delta: NonNegativeFloat = 0.0
     loss_clip_delta: PositiveFloat = 25
 
     # Per stage, `<stage>_patience` and `<stage>_start_from_epoch` follow the same convention:
