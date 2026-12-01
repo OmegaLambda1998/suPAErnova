@@ -244,8 +244,10 @@ class PAEConfig(BackendConfig):
     # If the *last* stage stops early, keep its best (lowest val_loss) weights instead of the
     # final epoch's. Earlier stages always keep their final epoch, which the next stage then
     # starts from. With `validation_frac = 0` val_loss is the test set, so choosing the best
-    # epoch selects on test data: that is why this is limited to the last stage.
-    last_stage_restore_best: bool = True
+    # epoch selects on test data: that is why this is limited to the last stage. Off by default:
+    # the best epoch of the (noisy) Δp stage was a lucky early epoch that changed from rerun to
+    # rerun (139 vs 1032) and gave a worse train loss than the end of the ΔM stage.
+    last_stage_restore_best: bool = False
     loss_clip_delta: PositiveFloat = 25
 
     # Per stage, `<stage>_patience` and `<stage>_start_from_epoch` follow the same convention:
@@ -280,7 +282,8 @@ class PAEConfig(BackendConfig):
     delta_p_epochs: PositiveInt = 100000
     delta_p_patience: PositiveFloat | PositiveInt = 0.05  # Stop after 5% idle epochs
     delta_p_start_from_epoch: NonNegativeFloat | NonNegativeInt | None = 0
-    delta_p_lr: PositiveFloat = 0.001
+    # 1e-3 (restarting from the ~5e-6 the ΔM stage ends at) kicked the weights out of the ΔM minimum
+    delta_p_lr: PositiveFloat = 0.0001
     delta_p_lr_decay_steps: PositiveInt | PositiveFloat = 0.1
     delta_p_lr_decay_rate: PositiveFloat = 0.1
     delta_p_lr_weight_decay_rate: PositiveFloat = 0.0001
