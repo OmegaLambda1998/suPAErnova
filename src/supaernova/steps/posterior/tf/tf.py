@@ -1797,7 +1797,11 @@ class TFPosteriorModel(ks.Model):
         return (
             pkr.new_step_size,
             pkr.inner_results.reach_max_depth,
-            pkr.inner_results.is_accepted,
+            # NUTS's own `is_accepted` is True whenever the trajectory moved
+            # off its start (~always), so it is not an accept rate. Use the
+            # mean Metropolis accept probability over the tree, which is what
+            # DualAveragingStepSizeAdaptation targets.
+            tf.exp(tf.minimum(pkr.inner_results.log_accept_ratio, 0.0)),
             pkr.inner_results.has_divergence,
             lp_min,
             lp_mean,
@@ -2255,14 +2259,14 @@ class TFPosteriorModel(ks.Model):
     def report_run_diagnostics(
         self,
         reach_max_depth: tf.Tensor,
-        is_accepted: tf.Tensor,
+        accept_prob: tf.Tensor,
         has_divergence: tf.Tensor,
     ) -> None:
         """Log NUTS health diagnostics for tuning `n_leapfrog`."""
         saturation_warn_threshold = 0.01
 
         saturation_rate = float(tf.reduce_mean(tf.cast(reach_max_depth, tf.float32)))
-        accept_rate = float(tf.reduce_mean(tf.cast(is_accepted, tf.float32)))
+        accept_rate = float(tf.reduce_mean(tf.cast(accept_prob, tf.float32)))
         divergence_rate = float(tf.reduce_mean(tf.cast(has_divergence, tf.float32)))
         self.log.info(
             f"HMC run-phase diagnostics: {saturation_rate:.2%} of steps hit "
@@ -2485,7 +2489,7 @@ class TFPosteriorModel(ks.Model):
             steps_done=plan["run_steps_done"],
             run_states=plan["run_states_seed"],
         )
-        # run_trace = (step_size, reach_max_depth, is_accepted,
+        # run_trace = (step_size, reach_max_depth, accept_prob,
         #              has_divergence, lp_min, lp_mean, lp_max,
         #              averaged_step_size)
         # run_trace is None when the run phase ran no chunks -- i.e. it was
