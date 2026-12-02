@@ -191,7 +191,7 @@ class PAEConfig(BackendConfig):
     # --- Optional ---
     analysis: PAEStepAnalysis | None = None
     debug: bool = False
-    profile: bool = False
+    profile: bool = True
     kfold: int = 0
     architecture: Literal["dense", "convolutional"] = "dense"
     encode_dims: tuple[PositiveInt, ...] = (256, 128)
@@ -205,10 +205,10 @@ class PAEConfig(BackendConfig):
     # changes (see `latent_order`). Each stage keeps its schedule: the stage that now comes
     # fifth uses the `delta_p_*` settings and the sixth the `delta_m_*` ones, so a swapped run
     # must also swap the schedules in its config.
-    delta_p_first: bool = False
+    delta_p_first: bool = True
 
-    min_redshift: float | None = None
-    max_redshift: float | None = None
+    min_redshift: float | None = 0.02
+    max_redshift: float | None = 1.0
     min_train_redshift: float | None = None
     max_train_redshift: float | None = None
     min_test_redshift: float | None = None
@@ -277,20 +277,21 @@ class PAEConfig(BackendConfig):
     zs_lr_decay_rate: PositiveFloat = 0.1
     zs_lr_weight_decay_rate: PositiveFloat = 0.0001
 
-    delta_m_epochs: PositiveInt = 5000
-    delta_m_patience: PositiveFloat | PositiveInt = 0.5  # Run for 100%
-    delta_m_start_from_epoch: NonNegativeFloat | NonNegativeInt | None = None
-    delta_m_lr: PositiveFloat = 0.005
-    delta_m_lr_decay_steps: PositiveInt | PositiveFloat = 1.0
+    # ΔM is trained second (after Δp, see `delta_p_first`): long, stops after 5% idle epochs
+    delta_m_epochs: PositiveInt = 100000
+    delta_m_patience: PositiveFloat | PositiveInt = 0.05
+    delta_m_start_from_epoch: NonNegativeFloat | NonNegativeInt | None = 0
+    delta_m_lr: PositiveFloat = 0.001
+    delta_m_lr_decay_steps: PositiveInt | PositiveFloat = 0.1
     delta_m_lr_decay_rate: PositiveFloat = 0.1
     delta_m_lr_weight_decay_rate: PositiveFloat = 0.0001
 
-    delta_p_epochs: PositiveInt = 100000
-    delta_p_patience: PositiveFloat | PositiveInt = 0.05  # Stop after 5% idle epochs
-    delta_p_start_from_epoch: NonNegativeFloat | NonNegativeInt | None = 0
-    # 1e-3 (restarting from the ~5e-6 the ΔM stage ends at) kicked the weights out of the ΔM minimum
-    delta_p_lr: PositiveFloat = 0.0001
-    delta_p_lr_decay_steps: PositiveInt | PositiveFloat = 0.1
+    # Δp is trained first (see `delta_p_first`): 5000 epochs, lr decaying over the run, runs for half the epochs
+    delta_p_epochs: PositiveInt = 5000
+    delta_p_patience: PositiveFloat | PositiveInt = 0.5
+    delta_p_start_from_epoch: NonNegativeFloat | NonNegativeInt | None = 0.5
+    delta_p_lr: PositiveFloat = 0.005
+    delta_p_lr_decay_steps: PositiveInt | PositiveFloat = 1.0
     delta_p_lr_decay_rate: PositiveFloat = 0.1
     delta_p_lr_weight_decay_rate: PositiveFloat = 0.0001
 

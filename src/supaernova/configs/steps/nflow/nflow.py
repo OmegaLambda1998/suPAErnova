@@ -92,7 +92,7 @@ class NFlowConfig(BackendConfig):
     # --- Optional ---
     analysis: NFlowStepAnalysis | None = None
     debug: bool = False
-    profile: bool = False
+    profile: bool = True
     kfold: int = 0
     save_best: bool = False
     repeats: PositiveInt = 1

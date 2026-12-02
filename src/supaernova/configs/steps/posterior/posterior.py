@@ -206,7 +206,7 @@ class PosteriorConfig(BackendConfig):
     n_run_steps: PositiveInt
     n_burnin_steps: NonNegativeInt | NonNegativeFloat
     n_adaption_steps: PositiveInt | PositiveFloat
-    n_walkers: PositiveInt | PositiveFloat = 1.0
+    n_walkers: PositiveInt | PositiveFloat = 5
     n_thinning: NonNegativeInt = 0
     # HMC sampling is driven as a Python loop over chunks so TensorBoard
     # writes, the progress bar and (optional) checkpoints happen between
@@ -222,7 +222,7 @@ class PosteriorConfig(BackendConfig):
     log_likelihood_scale: PositiveFloat = 1.0
     log_likelihood_spec_sum: bool = False
     log_likelihood_sum: bool = False
-    step_size_scale: Literal["min", "max", "shift"] = "shift"
+    step_size_scale: Literal["min", "max", "shift"] = "min"
     fractional_error: bool = True
     weighted_error: bool = True
     measurement_error: bool = True
@@ -231,7 +231,7 @@ class PosteriorConfig(BackendConfig):
     generalised_u_latents: float = 1
     # --- Optional ---
     debug: bool = False
-    profile: bool = False
+    profile: bool = True
     analysis: PosteriorStepAnalysis | None = None
     kfold: int = 0
     train_subset: bool = True
@@ -267,8 +267,8 @@ class PosteriorConfig(BackendConfig):
 
     # - MAP -
     random_initial_positions: bool = False
-    tolerance: PositiveFloat = 5e-3
-    x_tolerance: NonNegativeFloat = 5e-3
+    tolerance: PositiveFloat = 1e-2
+    x_tolerance: NonNegativeFloat = 1e-2
     f_relative_tolerance: NonNegativeFloat = 0
     f_absolute_tolerance: NonNegativeFloat = 0
     max_iterations: PositiveInt = 2500

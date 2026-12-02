@@ -23,7 +23,7 @@ class SimStepAnalysis(DataStepAnalysis):
 
 
 class SimConfig(StepConfig):
-    n_sn: PositiveInt | None = None
+    n_sn: PositiveInt | None = 250
     analysis: SimStepAnalysis | None = None
     redshift: PositiveFloat = 0
     filters: list[Path] | None = None

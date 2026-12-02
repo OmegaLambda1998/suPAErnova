@@ -158,8 +158,8 @@ class TFPAEConfig(PAEConfig):
         return get_loss(loss)
 
     # --- Optional ---
-    kernel_regulariser: ConfigInputObject[RegulariserObject] | None = None
-    kernel_regulariser_penalty: PositiveFloat | None = None
+    kernel_regulariser: ConfigInputObject[RegulariserObject] | None = "L2"
+    kernel_regulariser_penalty: PositiveFloat | None = 100
 
     @computed_field
     @cached_property

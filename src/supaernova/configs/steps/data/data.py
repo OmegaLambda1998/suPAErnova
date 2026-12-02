@@ -145,7 +145,7 @@ class DataConfig(StepConfig):
     # --- Optional ---
     data_splits: Path | None = None
     train_frac: float = Field(ge=0, le=1, default=0.75)
-    n_kfolds: PositiveInt | None = None
+    n_kfolds: PositiveInt | None = 1
     colourlaw: Path | None = None
     filters: list[Path] | None = None
     n_phot: NonNegativeInt | Literal[-1] = -1
@@ -162,10 +162,10 @@ class DataConfig(StepConfig):
     salt_model: str | Path = "salt2"
     min_redshift: float = -np.inf
     max_redshift: float = np.inf
-    min_phase: float = -np.inf
-    max_phase: float = np.inf
-    min_wavelength: float = -np.inf
-    max_wavelength: float = np.inf
+    min_phase: float = -10
+    max_phase: float = 40
+    min_wavelength: float = 3298.68
+    max_wavelength: float = 9701.23
 
     # === Model Validators ===
     # --- Before ---

@@ -81,7 +81,7 @@ class TFNFlowConfig(NFlowConfig):
     # === Class Methods ===
     # === Field Variables ===
     # --- Required ---
-    activation: ConfigInputObject[ActivationObject] | None = None
+    activation: ConfigInputObject[ActivationObject] | None = "relu"
 
     @computed_field
     @cached_property
