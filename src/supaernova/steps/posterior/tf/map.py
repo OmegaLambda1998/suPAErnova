@@ -336,6 +336,197 @@ class PosteriorMap(tf.Module):
         for i in range(self.n_u_latents):
             self.labels.append(f"μ{i}")
 
+        # === Whitening ===
+        # HMC can sample whitened coordinates y instead of the unconstrained
+        # coordinates u, with u = loc + S y and S Sᵀ ≈ the per-SN posterior
+        # covariance (a dense per-SN mass matrix). The stage sits innermost in
+        # `constrain` / `unconstrain`: x = bijectors(loc + S y), y = S⁻¹(u - loc).
+        #
+        # State is kept in the `full=True` layout (ΔM, Δp, bias, μΔAᵥ, μ-latents),
+        # with an identity block for every parameter the sampler does not move,
+        # so the fixed values `get_position` inserts pass through unchanged.
+        # `sampler_idx` picks the sampled rows/columns for non-full calls.
+        #
+        # The tensors are Variables so the traced target reads them on every call
+        # (they change between MAP, HMC and the covariance re-whitening), and are
+        # held in `vars()` so checkpoints do not track them. `whitening_active`
+        # is a plain flag flipped only outside traced code; while it is False
+        # `constrain` / `unconstrain` are exactly as before.
+        self.n_full = 4 + self.n_u_latents
+        sampler_idx = []
+        if self.train_delta_m:
+            sampler_idx.append(0)
+        if self.train_delta_p:
+            sampler_idx.append(1)
+        if self.train_bias:
+            sampler_idx.append(2)
+        if self.nflow.physical_latents:
+            sampler_idx.append(3)
+        sampler_idx.extend(range(4, self.n_full))
+        assert len(sampler_idx) == self.n_pos
+        # Plain array in `vars()`: tf.Module would wrap a list in a tracking wrapper
+        self.sampler_idx: npt.NDArray[np.int32]
+        vars(self)["sampler_idx"] = np.asarray(sampler_idx, dtype=np.int32)
+
+        self.whitening_active: bool = False
+        vars(self)["whiten_loc"] = tf.Variable(
+            tf.zeros((1, self.n_full)),
+            trainable=False,
+            shape=tf.TensorShape([None, self.n_full]),
+        )
+        vars(self)["whiten_scale"] = tf.Variable(
+            tf.eye(self.n_full, batch_shape=[1]),
+            trainable=False,
+            shape=tf.TensorShape([None, self.n_full, self.n_full]),
+        )
+        vars(self)["whiten_inv"] = tf.Variable(
+            tf.eye(self.n_full, batch_shape=[1]),
+            trainable=False,
+            shape=tf.TensorShape([None, self.n_full, self.n_full]),
+        )
+
+        # Whether any parameter has a (non-identity) bound transform, in which
+        # case the HMC target needs the log-det Jacobian of that transform.
+        self.has_bounds: bool = any(
+            not isinstance(t, tfb.Identity)
+            for t in (
+                self.delta_m_transform,
+                self.delta_p_transform,
+                self.bias_transform,
+                self.u_delta_av_transform,
+                self.u_latents_transform,
+            )
+        )
+
+    def sampler_prior_std(self) -> "npt.NDArray[np.float64]":
+        """Prior scale of every sampled parameter, in sampler order.
+
+        Used as the unit in which whitening regularises the posterior
+        precision, so no direction is ever treated as wider than the prior.
+        This applies even to a parameter whose prior term is switched off.
+        """
+        std: list[float] = []
+        if self.train_delta_m:
+            std.append(float(self.delta_m_std))
+        if self.train_delta_p:
+            std.append(float(self.delta_p_std))
+        if self.train_bias:
+            std.append(float(self.bias_std))
+        if self.nflow.physical_latents:
+            std.append(float(self.u_delta_av_std))
+        std.extend([float(self.u_latents_std)] * self.n_u_latents)
+        return np.asarray(std, dtype=np.float64)
+
+    def _embed(self, loc: tf.Tensor, scale: tf.Tensor) -> tuple[tf.Tensor, ...]:
+        """Place sampler-layout whitening into the full layout (identity elsewhere)."""
+        eye = tf.eye(self.n_full, dtype=loc.dtype)
+        sel = tf.one_hot(self.sampler_idx, self.n_full, dtype=loc.dtype, axis=0)
+        # `sel` is [n_full, n_pos]: column j is the unit vector of sampler_idx[j].
+        loc_full = tf.linalg.matvec(sel, loc)
+        eye_p = tf.eye(len(self.sampler_idx), dtype=loc.dtype)
+        scale_full = eye + tf.matmul(
+            sel, tf.matmul(scale - eye_p, sel, transpose_b=True)
+        )
+        return loc_full, scale_full
+
+    def set_whitening(
+        self, loc: tf.Tensor, scale: tf.Tensor, inverse: tf.Tensor
+    ) -> None:
+        """Turn on whitening from sampler-layout tensors.
+
+        Args:
+            loc: ``[sn, n_pos]``, the unwhitened coordinates u mapped to y = 0.
+            scale: ``[sn, n_pos, n_pos]``, S in u = loc + S y.
+            inverse: ``[sn, n_pos, n_pos]``, S⁻¹.
+        """
+        dtype = self.whiten_loc.dtype
+        loc = tf.cast(loc, dtype)
+        loc_full, scale_full = self._embed(loc, tf.cast(scale, dtype))
+        _, inverse_full = self._embed(loc, tf.cast(inverse, dtype))
+        self.whiten_loc.assign(loc_full)
+        self.whiten_scale.assign(scale_full)
+        self.whiten_inv.assign(inverse_full)
+        self.whitening_active = True
+
+    def sampler_whitening(self) -> tuple[tf.Tensor, tf.Tensor, tf.Tensor]:
+        """The current whitening in sampler layout, as ``(loc, scale, inverse)``."""
+        idx = self.sampler_idx
+        loc = tf.gather(self.whiten_loc, idx, axis=-1)
+        scale = tf.gather(tf.gather(self.whiten_scale, idx, axis=-2), idx, axis=-1)
+        inverse = tf.gather(tf.gather(self.whiten_inv, idx, axis=-2), idx, axis=-1)
+        return loc, scale, inverse
+
+    def reset_whitening(self) -> None:
+        """Turn whitening off and put the identity back in the Variables."""
+        self.whitening_active = False
+        self.whiten_loc.assign(tf.zeros((1, self.n_full), self.whiten_loc.dtype))
+        eye = tf.eye(self.n_full, batch_shape=[1], dtype=self.whiten_scale.dtype)
+        self.whiten_scale.assign(eye)
+        self.whiten_inv.assign(eye)
+
+    def _whiten_forward(self, y: tf.Tensor, *, full: bool) -> tf.Tensor:
+        """u = loc + S y, broadcast over any leading sample axes."""
+        loc, scale = self.whiten_loc, self.whiten_scale
+        if not full:
+            loc = tf.gather(loc, self.sampler_idx, axis=-1)
+            scale = tf.gather(
+                tf.gather(scale, self.sampler_idx, axis=-2), self.sampler_idx, axis=-1
+            )
+        return loc + tf.linalg.matvec(scale, y)
+
+    def _whiten_inverse(self, u: tf.Tensor, *, full: bool) -> tf.Tensor:
+        """y = S⁻¹ (u - loc), broadcast over any leading sample axes."""
+        loc, inverse = self.whiten_loc, self.whiten_inv
+        if not full:
+            loc = tf.gather(loc, self.sampler_idx, axis=-1)
+            inverse = tf.gather(
+                tf.gather(inverse, self.sampler_idx, axis=-2), self.sampler_idx, axis=-1
+            )
+        return tf.linalg.matvec(inverse, u - loc)
+
+    def log_det_jacobian(self, position: tf.Tensor) -> tf.Tensor:
+        """log|∂x/∂u| of the bound transforms of every sampled parameter.
+
+        ``position`` is in sampler coordinates (whitened when whitening is on).
+        The whitening's own log|det S| is constant per SN and is left out, so
+        this is the term a sampler in the unconstrained frame needs on top of
+        the physical-space log-probability. It is exactly 0 when every
+        transform is the identity.
+
+        Returns:
+            ``[..., sn]``.
+        """
+        u = (
+            self._whiten_forward(position, full=False)
+            if self.whitening_active
+            else position
+        )
+        ldj = tf.zeros(tf.shape(u)[:-1], dtype=u.dtype)
+        i = 0
+        if self.train_delta_m:
+            ldj += self.delta_m_transform.forward_log_det_jacobian(
+                u[..., i : i + 1], event_ndims=1
+            )
+            i += 1
+        if self.train_delta_p:
+            ldj += self.delta_p_transform.forward_log_det_jacobian(
+                u[..., i : i + 1], event_ndims=1
+            )
+            i += 1
+        if self.train_bias:
+            ldj += self.bias_transform.forward_log_det_jacobian(
+                u[..., i : i + 1], event_ndims=1
+            )
+            i += 1
+        if self.nflow.physical_latents:
+            ldj += self.u_delta_av_transform.forward_log_det_jacobian(
+                u[..., i : i + 1], event_ndims=1
+            )
+            i += 1
+        return ldj + self.u_latents_transform.forward_log_det_jacobian(
+            u[..., i:], event_ndims=1
+        )
+
     def setup(
         self,
         stage: "PosteriorMAPStage",
@@ -788,6 +979,8 @@ class PosteriorMap(tf.Module):
         return tf.concat((delta_m, delta_p, bias, u_delta_av, u_latents), axis=-1)
 
     def constrain(self, position: tf.Tensor, *, full: bool = False) -> tf.Tensor:
+        if self.whitening_active:
+            position = self._whiten_forward(position, full=full)
         constrained = []
         i = 0
         if self.train_delta_m or full:
@@ -843,7 +1036,10 @@ class PosteriorMap(tf.Module):
         unconstrained_u_latents = self.u_latents_transform.inverse(u_latents)
         unconstrained.append(unconstrained_u_latents)
 
-        return tf.concat(unconstrained, axis=-1)
+        unconstrained = tf.concat(unconstrained, axis=-1)
+        if self.whitening_active:
+            unconstrained = self._whiten_inverse(unconstrained, full=full)
+        return unconstrained
 
     def prior(self, position: tf.Tensor) -> tf.Tensor:
         zero_prior = tf.zeros(position.shape[:-1])

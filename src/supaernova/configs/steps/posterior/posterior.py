@@ -222,7 +222,25 @@ class PosteriorConfig(BackendConfig):
     log_likelihood_scale: PositiveFloat = 1.0
     log_likelihood_spec_sum: bool = False
     log_likelihood_sum: bool = False
-    step_size_scale: Literal["min", "max", "shift"] = "min"
+    # How the HMC start position and step size are chosen:
+    #  - "min" / "max" / "shift": per-parameter step sizes from the MAP fit
+    #    (the minimum / maximum of the configured and observed spread, or the
+    #    MAP shift). Every SN's chains share the same parameter scales.
+    #  - "laplace": whiten the sampler's coordinates per SN with the Cholesky-like
+    #    factor of the Laplace (MAP Hessian) covariance, so NUTS works in a
+    #    frame where each posterior is roughly standard normal. Equivalent to a
+    #    dense per-SN mass matrix.
+    #  - "covariance": as "laplace", then re-whiten from the samples of the first
+    #    `covariance_window` fraction of adaption and finish adaption there.
+    step_size_scale: Literal["min", "max", "shift", "laplace", "covariance"] = (
+        "covariance"
+    )
+    # Fraction of `n_adaption_steps` spent in the Laplace-whitened frame before
+    # `step_size_scale = "covariance"` re-whitens from the samples.
+    covariance_window: Annotated[float, Field(gt=0, lt=1)] = 0.4
+    # Walker start jitter, in standard deviations of the whitened frame (or in
+    # step sizes for "min" / "max" / "shift"). 0 starts every walker at the MAP.
+    init_dispersion: NonNegativeFloat = 1.0
     fractional_error: bool = True
     weighted_error: bool = True
     measurement_error: bool = True

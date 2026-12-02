@@ -176,6 +176,11 @@ class TFPosteriorModel(ks.Model):
         self.log_likelihood_spec_sum = self.options.log_likelihood_spec_sum
         self.log_likelihood_sum = self.options.log_likelihood_sum
         self.step_size_scale = self.options.step_size_scale
+        self.covariance_window: float = self.options.covariance_window
+        self.init_dispersion: float = self.options.init_dispersion
+        # Whitened step size: NUTS starts every coordinate at this fraction of a
+        # posterior standard deviation and dual averaging adapts from there
+        self.whitened_step_size: float = 0.5
         self.fractional_error = self.options.fractional_error
         self.weighted_error = self.options.weighted_error
 
@@ -1690,13 +1695,20 @@ class TFPosteriorModel(ks.Model):
         additional_outputs: bool = False,
     ) -> tf.Tensor | tuple[tf.Tensor, tf.Tensor, tf.Tensor]:
 
-        input_position = self.map.get_position(tf.convert_to_tensor(pos)[0, ...])
+        position = tf.convert_to_tensor(pos)[0, ...]
+        input_position = self.map.get_position(position)
         log_prob, log_like, log_prior, _, _ = self._forward(
             input_position, additional_outputs=True
         )
 
         if additional_outputs:
             return log_prior, log_like, log_prob
+        # The sampler moves in unconstrained (and possibly whitened) coordinates,
+        # so its density needs the Jacobian of the bound transforms. The
+        # reported log-probabilities above stay physical. It is 0 (and skipped)
+        # when every transform is the identity.
+        if self.map.has_bounds:
+            log_prob = log_prob + self.map.log_det_jacobian(position)
         return log_prob
 
     def _recompute_sample_diagnostics(
@@ -1776,7 +1788,11 @@ class TFPosteriorModel(ks.Model):
             lp, ll, lprob = self.unnormalized_posterior_log_prob(
                 batch, additional_outputs=True
             )
-            zsb = self.map.nflow.u_to_z(batch[..., -n_flow:], permute=True)
+            # `batch` is in sampler coordinates (unconstrained, maybe whitened),
+            # while the flow wants the physical latents
+            zsb = self.map.nflow.u_to_z(
+                self.map.constrain(batch)[..., -n_flow:], permute=True
+            )
             for store, value in zip(stores, (lp, ll, lprob, zsb), strict=True):
                 store.append(value)
         return tuple(tf.concat(s, axis=0) for s in stores)  # type: ignore[return-value]
@@ -1880,10 +1896,34 @@ class TFPosteriorModel(ks.Model):
         )
         return chunk.all_states, chunk.trace, chunk.final_kernel_results
 
+    def _adaption_window_steps(self) -> tuple[int, int]:
+        """Steps of the first (Laplace) and second (sample-covariance) adaption window.
+
+        ``step_size_scale = "covariance"`` splits adaption in two; otherwise the
+        whole phase is the first window and the second is empty.
+        """
+        if self.step_size_scale != "covariance":
+            return self.n_adaption_steps, 0
+        first = min(
+            max(1, round(self.covariance_window * self.n_adaption_steps)),
+            max(1, self.n_adaption_steps - 1),
+        )
+        return first, self.n_adaption_steps - first
+
+    def _phase_totals(self) -> dict[str, int]:
+        """Step count of every sampling phase, in execution order."""
+        first, second = self._adaption_window_steps()
+        totals = {"adaption": first}
+        if second:
+            totals["adaption_cov"] = second
+        totals["burnin"] = self.n_burnin_steps
+        totals["run"] = self.n_run_steps
+        return totals
+
     def _run_sampling_phase(
         self,
         *,
-        phase: "Literal['adaption', 'burnin', 'run']",
+        phase: "Literal['adaption', 'adaption_cov', 'burnin', 'run']",
         kernel: tfp.mcmc.TransitionKernel,
         state: tf.Tensor,
         total_steps: int,
@@ -1901,7 +1941,12 @@ class TFPosteriorModel(ks.Model):
     ]:
         traces: list[Sequence[tf.Tensor]] = []
         run_states = list(run_states) if run_states is not None else []
-        keep_states = phase == "run"
+        # The run phase records its states; the first adaption window keeps its
+        # too, to estimate the sample covariance that re-whitens the second.
+        keep_states = phase == "run" or (
+            phase == "adaption" and self.step_size_scale == "covariance"
+        )
+        shard_prefix = "states" if phase == "run" else "adapt"
 
         # The Python chunk loop only earns its keep when it has something to do
         # between chunks: write a resume checkpoint, or emit per-chunk
@@ -1914,7 +1959,7 @@ class TFPosteriorModel(ks.Model):
         # Fresh run phase (not a resume that pre-seeded run_states): drop any
         # per-chunk state shards left behind by an earlier interrupted run.
         if keep_states and hmc_savepath is not None and not run_states:
-            for stale in (hmc_savepath / "run").glob("states_*.npy"):
+            for stale in (hmc_savepath / "run").glob(f"{shard_prefix}_*.npy"):
                 stale.unlink()
 
         while steps_done < total_steps:
@@ -1944,6 +1989,7 @@ class TFPosteriorModel(ks.Model):
                     steps_done=steps_done,
                     latest_states=all_states if keep_states else None,
                     hmc_savepath=hmc_savepath,
+                    shard_prefix=shard_prefix,
                 )
 
         full_trace = None
@@ -1974,6 +2020,7 @@ class TFPosteriorModel(ks.Model):
         steps_done: int,
         latest_states: "tf.Tensor | None",
         hmc_savepath: "Path",
+        shard_prefix: str = "states",
     ) -> None:
         """Atomically write the intermediate HMC run state after one chunk.
 
@@ -1994,8 +2041,16 @@ class TFPosteriorModel(ks.Model):
         for i, leaf in enumerate(leaves):
             arrays[f"pkr_{i}"] = np.asarray(leaf)
 
-        if phase == "run" and latest_states is not None:
-            shard = run_dir / f"states_{steps_done:09d}.npy"
+        # Chain states are in the sampler's (possibly whitened) coordinates, so
+        # the whitening they were taken in is saved with them.
+        if self.map.whitening_active:
+            loc, scale, inverse = self.map.sampler_whitening()
+            arrays["whiten_loc"] = np.asarray(loc)
+            arrays["whiten_scale"] = np.asarray(scale)
+            arrays["whiten_inv"] = np.asarray(inverse)
+
+        if latest_states is not None:
+            shard = run_dir / f"{shard_prefix}_{steps_done:09d}.npy"
             tmp_shard = shard.parent / f"{shard.name}.tmp"
             with tmp_shard.open("wb") as handle:
                 np.save(handle, np.asarray(latest_states))
@@ -2011,6 +2066,7 @@ class TFPosteriorModel(ks.Model):
             "n_burnin_steps": int(self.n_burnin_steps),
             "n_run_steps": int(self.n_run_steps),
             "n_walkers": int(self.n_walkers),
+            "whitening": self._whitening_kind(),
         }
 
         tmp_npz = run_dir / "run_state.npz.tmp"
@@ -2047,6 +2103,7 @@ class TFPosteriorModel(ks.Model):
             or meta.get("n_burnin_steps") != int(self.n_burnin_steps)
             or meta.get("n_run_steps") != int(self.n_run_steps)
             or meta.get("n_walkers") != int(self.n_walkers)
+            or meta.get("whitening", "none") != self._whitening_kind()
         ):
             self.log.warning(
                 f"Ignoring HMC run-state checkpoint at {run_dir}: it was "
@@ -2054,12 +2111,7 @@ class TFPosteriorModel(ks.Model):
             )
             return None
 
-        totals = {
-            "adaption": self.n_adaption_steps,
-            "burnin": self.n_burnin_steps,
-            "run": self.n_run_steps,
-        }
-        total = totals[meta["phase"]]
+        total = self._phase_totals()[meta["phase"]]
         self.log.info(
             f"Resuming HMC from {run_dir} "
             f"(phase={meta['phase']}, {meta['steps_done']}/{total} steps done)."
@@ -2075,13 +2127,131 @@ class TFPosteriorModel(ks.Model):
             # rather than as append-only shards.
             run_states = data["run_states"]
 
-        return {"meta": meta, "data": data, "run_states": run_states}
+        adapt_states = None
+        adapt_shards = sorted(run_dir.glob("adapt_*.npy"))
+        if adapt_shards:
+            adapt_states = np.concatenate(
+                [np.load(shard) for shard in adapt_shards], axis=0
+            )
+
+        return {
+            "meta": meta,
+            "data": data,
+            "run_states": run_states,
+            "adapt_states": adapt_states,
+        }
+
+    def _covariance_rewhiten(
+        self, window: "tf.Tensor | None", state: tf.Tensor
+    ) -> tf.Tensor:
+        """Re-whiten from the first adaption window's samples (``"covariance"``).
+
+        Pools the later half of the window's draws over walkers and steps per SN,
+        shrinks the sample covariance 10% towards its diagonal (autocorrelated
+        draws from few walkers give a noisy off-diagonal), and whitens with it
+        by the same prior-unit regularisation as the Laplace whitening. An SN
+        without a usable covariance keeps its Laplace whitening.
+
+        Args:
+            window: ``[steps, walkers, sn, p]`` states of the first window, in
+                the Laplace-whitened coordinates (None if none were kept).
+            state: ``[walkers, sn, p]`` current chain state, same coordinates.
+
+        Returns:
+            ``state`` expressed in the new whitened coordinates.
+        """
+        if window is None or int(window.shape[0]) < 4:
+            self.log.warning(
+                "No usable first-window samples to estimate the covariance from; "
+                "keeping the Laplace whitening."
+            )
+            return state
+
+        old_loc, old_scale, old_inverse = self.map.sampler_whitening()
+        use = window[int(window.shape[0]) // 2 :]
+        u = self.map._whiten_forward(use, full=False)
+        n_params = int(u.shape[-1])
+        n_sn = int(u.shape[-2])
+        draws = tf.cast(
+            tf.reshape(tf.transpose(u, [2, 0, 1, 3]), [n_sn, -1, n_params]),
+            tf.float64,
+        )
+        n_draws = int(draws.shape[1])
+        mean = tf.reduce_mean(draws, axis=1)
+        centred = draws - mean[:, None, :]
+        cov = tf.einsum("snp,snq->spq", centred, centred) / float(n_draws - 1)
+        cov = 0.9 * cov + 0.1 * tf.linalg.diag(tf.linalg.diag_part(cov))
+        usable = tf.logical_and(
+            tf.reduce_all(tf.math.is_finite(cov), axis=(-2, -1)),
+            tf.reduce_all(tf.linalg.diag_part(cov) > 0, axis=-1),
+        )
+        cov_safe = tf.where(
+            usable[:, None, None],
+            cov,
+            tf.eye(n_params, batch_shape=[1], dtype=tf.float64),
+        )
+        precision = tf.linalg.inv(cov_safe)
+        loc, scale, inverse, _ = self._whitening_from_precision(
+            precision, tf.cast(mean, old_loc.dtype)
+        )
+
+        keep = usable[:, None]
+        loc = tf.where(keep, loc, old_loc)
+        scale = tf.where(usable[:, None, None], scale, old_scale)
+        inverse = tf.where(usable[:, None, None], inverse, old_inverse)
+
+        u_now = self.map._whiten_forward(state, full=False)
+        self.map.set_whitening(loc, scale, inverse)
+        new_state = self.map._whiten_inverse(u_now, full=False)
+
+        ratio = tf.sqrt(tf.reduce_sum(tf.square(scale), axis=-1)) / tf.sqrt(
+            tf.reduce_sum(tf.square(old_scale), axis=-1)
+        )
+        self._whitening_info["cov_usable"] = usable.numpy()
+        self._whitening_info["cov_std_ratio"] = ratio.numpy()
+        n_kept = int(tf.reduce_sum(tf.cast(tf.logical_not(usable), tf.int32)))
+        self.log.info(
+            f"HMC covariance whitening: {n_kept}/{n_sn} SNe kept the Laplace "
+            f"whitening; sample / Laplace posterior std, mean over SNe "
+            f"{tf.reduce_mean(ratio, axis=0).numpy()}"
+        )
+        return new_state
+
+    def _save_whitening_info(
+        self, path: "Path", valid_indices: "tf.Tensor | None"
+    ) -> None:
+        """Write which SNe were regularised (and the whitening scales) to ``whitening.npz``.
+
+        Everything is per valid SN; ``sn_index`` maps rows back to the full SN
+        axis, and ``map_converged`` is the MAP's convergence flag for the same rows.
+        """
+        info = getattr(self, "_whitening_info", None)
+        if not info:
+            return
+        converged = np.asarray(self.map.converged)[0]
+        sn_index = (
+            np.arange(converged.shape[0])
+            if valid_indices is None
+            else np.asarray(valid_indices)
+        )
+        np.savez(
+            path / "whitening.npz",
+            mode=self._whitening_kind(),
+            sn_index=sn_index,
+            map_converged=converged[sn_index],
+            **info,
+        )
+
+    def _whitening_kind(self) -> str:
+        """What the HMC state's coordinates are: ``"none"``, ``"laplace"`` or ``"covariance"``."""
+        return self.step_size_scale if self._whitened else "none"
 
     def _hmc_resume_plan(
         self,
         hmc_savepath: "Path | None",
         position: tf.Tensor,
         kernel_adaption: tfp.mcmc.TransitionKernel,
+        kernel_adaption_cov: tfp.mcmc.TransitionKernel | None,
         kernel_burnin: tfp.mcmc.TransitionKernel,
         kernel_run: tfp.mcmc.TransitionKernel,
     ) -> "dict[str, Any]":
@@ -2094,12 +2264,18 @@ class TFPosteriorModel(ks.Model):
         Args:
             hmc_savepath: ``<savepath>/hmc`` or None.
             position: the fresh (unconstrained, restricted-SN) start position.
-            kernel_adaption: the adaption kernel (for the resume template).
+            kernel_adaption: the (first-window) adaption kernel (for the resume
+                template).
+            kernel_adaption_cov: the second-window adaption kernel, or None
+                unless ``step_size_scale = "covariance"``.
             kernel_burnin: the burn-in kernel (for the resume template).
             kernel_run: the run kernel (for the resume template).
 
         Returns:
-            ``skip_adaption`` / ``skip_burnin`` (bool), ``adaption_state`` /
+            ``skip_adaption`` / ``skip_burnin`` (bool), ``adaption_phase``
+            (``"adaption"`` or ``"adaption_cov"``: the window to resume in),
+            ``adapt_states_seed`` (first-window states recorded so far),
+            ``adaption_state`` /
             ``adaption_pkr`` / ``adaption_steps_done`` (start of the adaption
             phase), ``burnin_state`` / ``burnin_pkr`` / ``burnin_steps_done``
             (start of the burn-in phase, or -- when ``skip_burnin`` -- its
@@ -2109,6 +2285,8 @@ class TFPosteriorModel(ks.Model):
         plan: dict[str, Any] = {
             "skip_adaption": False,
             "skip_burnin": False,
+            "adaption_phase": "adaption",
+            "adapt_states_seed": None,
             "adaption_state": position,
             "adaption_pkr": None,
             "adaption_steps_done": 0,
@@ -2129,16 +2307,22 @@ class TFPosteriorModel(ks.Model):
         self._hmc_seed = tf.constant(data["hmc_seed"], dtype=tf.int32)
         state = tf.constant(data["state"])
 
-        phase_order = ("adaption", "burnin", "run")
-        totals = {
-            "adaption": self.n_adaption_steps,
-            "burnin": self.n_burnin_steps,
-            "run": self.n_run_steps,
-        }
+        # The state lives in the whitened coordinates it was saved in; restore
+        # them before anything evaluates the target (kernel templates do).
+        if "whiten_loc" in data.files:
+            self.map.set_whitening(
+                tf.constant(data["whiten_loc"]),
+                tf.constant(data["whiten_scale"]),
+                tf.constant(data["whiten_inv"]),
+            )
+
+        totals = self._phase_totals()
+        phase_order = tuple(totals)
         done_phase_offset = sum(
             totals[p] for p in phase_order[: phase_order.index(meta["phase"])]
         )
-        self.sample_progress.update(meta["steps_done"] + done_phase_offset)
+        if self.sample_progress is not None:
+            self.sample_progress.update(meta["steps_done"] + done_phase_offset)
 
         if meta["phase"] == "run":
             plan["skip_adaption"] = True
@@ -2157,12 +2341,22 @@ class TFPosteriorModel(ks.Model):
                 kernel_burnin, state, data, meta["n_pkr_leaves"]
             )
             plan["burnin_steps_done"] = int(meta["steps_done"])
+        elif meta["phase"] == "adaption_cov":
+            assert kernel_adaption_cov is not None
+            plan["adaption_phase"] = "adaption_cov"
+            plan["adaption_state"] = state
+            plan["adaption_pkr"] = self._restore_pkr(
+                kernel_adaption_cov, state, data, meta["n_pkr_leaves"]
+            )
+            plan["adaption_steps_done"] = int(meta["steps_done"])
         else:  # "adaption"
             plan["adaption_state"] = state
             plan["adaption_pkr"] = self._restore_pkr(
                 kernel_adaption, state, data, meta["n_pkr_leaves"]
             )
             plan["adaption_steps_done"] = int(meta["steps_done"])
+            if resume["adapt_states"] is not None:
+                plan["adapt_states_seed"] = [tf.constant(resume["adapt_states"])]
         return plan
 
     @staticmethod
@@ -2220,6 +2414,7 @@ class TFPosteriorModel(ks.Model):
         first.
         """
         step_size_drift_warn_threshold = 0.05
+        n_steps = int(adaption_step_size.shape[0])
 
         # Compare the averaged step-size trace's last two adaption windows: if it's
         # still moving this late in adaption, it hasn't converged and
@@ -2227,14 +2422,14 @@ class TFPosteriorModel(ks.Model):
         # two windows means there isn't enough signal to judge convergence
         # either way.
         min_steps_for_plateau_check = 20
-        if self.n_adaption_steps < min_steps_for_plateau_check:
+        if n_steps < min_steps_for_plateau_check:
             self.log.debug(
                 "Skipping adaption step-size plateau check: "
-                f"n_adaption_steps={self.n_adaption_steps} is too small to assess."
+                f"{n_steps} adaption steps is too small to assess."
             )
             return
 
-        window = max(1, self.n_adaption_steps // 10)
+        window = max(1, n_steps // 10)
         penultimate = tf.reduce_mean(adaption_step_size[-2 * window : -window], axis=0)
         final = tf.reduce_mean(adaption_step_size[-window:], axis=0)
         relative_change = float(
@@ -2245,13 +2440,13 @@ class TFPosteriorModel(ks.Model):
         self.log.info(
             f"HMC step-size adaptation: {relative_change:.2%} relative "
             f"averaged step-size change between the last two {window}-step windows of the "
-            f"{self.n_adaption_steps}-step adaption phase."
+            f"{n_steps}-step adaption phase."
         )
         if relative_change > step_size_drift_warn_threshold:
             self.log.warning(
                 f"Averaged step size is still changing by {relative_change:.2%} "
                 "near the end of adaption -- it may not have converged "
-                f"within n_adaption_steps={self.n_adaption_steps}. Consider "
+                f"within {n_steps} steps (n_adaption_steps={self.n_adaption_steps}). Consider "
                 "increasing n_adaption_steps (Ctrl+C now to cancel before "
                 "the burn-in/run phases)."
             )
@@ -2296,7 +2491,12 @@ class TFPosteriorModel(ks.Model):
         """
         initial_position = self.map.position.best
 
-        if self.step_size_scale == "shift":
+        if self._whitened:
+            # The whitening carries the per-parameter scales, so every
+            # coordinate starts from the same step.
+            step_size = self.whitened_step_size * tf.ones_like(initial_position)[0, ...]
+            self.log.debug(f"Whitened step size: {self.whitened_step_size}")
+        elif self.step_size_scale == "shift":
             original_position = self.map.position.original
             step_size = tf.where(
                 self.map.converged[..., None],
@@ -2345,17 +2545,232 @@ class TFPosteriorModel(ks.Model):
             tf.expand_dims(step_size, axis=0), repeats=self.n_walkers, axis=0
         )
 
-        # if self.n_walkers > 1:
-        #     # Start each walker from an independently-jittered point around the
-        #     # MAP estimate (scaled by the per-SN step size) rather than every
-        #     # walker replicating the exact same starting position -- identical
-        #     # starts make extra walkers pseudo-replicates of a single
-        #     # trajectory rather than independent explorations of the posterior.
-        #     initial_position += tf.random.normal(
-        #         tf.shape(initial_position), stddev=(1 - 1 / self.n_walkers) * step_size
-        #     )
+        # Start each walker from an independently-jittered point around the MAP
+        # estimate (in step sizes) rather than every walker replicating the exact
+        # same starting position -- identical starts make extra walkers
+        # pseudo-replicates of one trajectory, so R-hat could not see a walker
+        # stuck away from the others. Whitened runs jitter in whitened units
+        # once the whitening exists (see `_init_whitening`).
+        if self.init_dispersion > 0 and not self._whitened:
+            initial_position = initial_position + (
+                self.init_dispersion * self._init_noise(initial_position) * step_size
+            )
 
         return initial_position, step_size
+
+    def _init_noise(self, like: tf.Tensor) -> tf.Tensor:
+        """Standard-normal start jitter shaped like ``like``, from the run seed.
+
+        Stateless, so a rerun or a resumed run draws the same starts.
+        """
+        return tf.random.stateless_normal(
+            tf.shape(like), seed=[self.seed, 1], dtype=like.dtype
+        )
+
+    @property
+    def _whitened(self) -> bool:
+        """Whether HMC samples whitened coordinates."""
+        return self.step_size_scale in ("laplace", "covariance")
+
+    def _laplace_precision(self, position: tf.Tensor) -> tf.Tensor:
+        """Per-SN negative Hessian of the HMC target, in sampler coordinates.
+
+        SNe are independent, so row ``j`` of every SN's Hessian is the
+        gradient of the summed ``∂ log p / ∂u_j`` over SNe: ``p + 1`` backward
+        passes for all SNe at once.
+
+        Args:
+            position: ``[1, sn, p]`` start (the MAP) with whitening off.
+
+        Returns:
+            ``[sn, p, p]``, float32. Entries are non-finite for an SN whose
+            target (or its derivative) is.
+        """
+        position = tf.convert_to_tensor(position)
+        n_params = int(position.shape[-1])
+        with tf.GradientTape(persistent=True) as outer:
+            outer.watch(position)
+            with tf.GradientTape() as inner:
+                inner.watch(position)
+                log_prob = self.unnormalized_posterior_log_prob(position)
+                total = tf.reduce_sum(
+                    tf.where(
+                        tf.math.is_finite(log_prob), log_prob, tf.zeros_like(log_prob)
+                    )
+                )
+            grad = inner.gradient(total, position)
+            rows = [
+                outer.gradient(
+                    tf.reduce_sum(grad[..., j]),
+                    position,
+                    unconnected_gradients=tf.UnconnectedGradients.ZERO,
+                )
+                for j in range(n_params)
+            ]
+        del outer
+        hessian = tf.stack(rows, axis=-2)[0]
+
+        # Second derivatives through the model can be non-finite even where the
+        # first derivatives are fine, so fall back, per SN, to central differences
+        # of the first-order gradient.
+        finite = tf.reduce_all(tf.math.is_finite(hessian), axis=(-2, -1))
+        grad_finite = tf.reduce_all(tf.math.is_finite(grad[0]), axis=-1)
+        self.log.info(
+            f"Laplace Hessian: {int(tf.reduce_sum(tf.cast(finite, tf.int32)))}"
+            f"/{int(finite.shape[0])} SNe finite from autodiff "
+            f"({int(tf.reduce_sum(tf.cast(grad_finite, tf.int32)))} with a finite gradient)"
+        )
+        if not bool(tf.reduce_all(finite)):
+            fd = self._finite_difference_hessian(position)
+            hessian = tf.where(finite[:, None, None], hessian, fd)
+            n_fd = int(
+                tf.reduce_sum(
+                    tf.cast(
+                        tf.reduce_all(tf.math.is_finite(hessian), axis=(-2, -1)),
+                        tf.int32,
+                    )
+                )
+            )
+            self.log.info(
+                f"Laplace Hessian: {n_fd}/{int(finite.shape[0])} SNe finite after "
+                "the finite-difference fallback"
+            )
+        return -hessian
+
+    def _target_gradient(self, position: tf.Tensor) -> tf.Tensor:
+        """``∂ Σ_sn log p / ∂u`` of the HMC target, ``[1, sn, p]``."""
+        with tf.GradientTape() as tape:
+            tape.watch(position)
+            log_prob = self.unnormalized_posterior_log_prob(position)
+            total = tf.reduce_sum(
+                tf.where(tf.math.is_finite(log_prob), log_prob, tf.zeros_like(log_prob))
+            )
+        return tape.gradient(
+            total, position, unconnected_gradients=tf.UnconnectedGradients.ZERO
+        )
+
+    def _finite_difference_hessian(self, position: tf.Tensor) -> tf.Tensor:
+        """Per-SN Hessian from central differences of the gradient, ``[sn, p, p]``.
+
+        The step is 1% of each parameter's prior scale. Row ``j`` perturbs
+        parameter ``j`` of every SN at once, which is exact since SNe are
+        independent.
+        """
+        n_params = int(position.shape[-1])
+        step = 0.01 * tf.constant(self.map.sampler_prior_std(), dtype=position.dtype)
+        rows = []
+        for j in range(n_params):
+            shift = tf.one_hot(j, n_params, dtype=position.dtype) * step[j]
+            up = self._target_gradient(position + shift)
+            down = self._target_gradient(position - shift)
+            rows.append((up - down) / (2.0 * step[j]))
+        return tf.stack(rows, axis=-2)[0]
+
+    def _whitening_from_precision(
+        self, precision: tf.Tensor, loc: tf.Tensor
+    ) -> tuple[tf.Tensor, tf.Tensor, tf.Tensor, tf.Tensor]:
+        """Whitening ``u = loc + S y`` with ``S Sᵀ ≈ precision⁻¹``, regularised.
+
+        The precision is rescaled by the prior scale ``D`` of each parameter, so
+        ``D P D`` is in prior units and its eigenvalues are clipped to
+        ``[1, 1e8]``: no direction is wider than the prior (which also covers a
+        flat ΔM or Δp), indefinite Hessians from an unconverged MAP are made
+        positive-definite, and degenerate directions cannot collapse the step.
+        An SN with a non-finite precision falls back to ``S = D``.
+
+        Args:
+            precision: ``[sn, p, p]``.
+            loc: ``[sn, p]``, mapped to ``y = 0``.
+
+        Returns:
+            ``(loc, scale, inverse, clipped)``; ``clipped`` is ``[sn]``, True
+            where any eigenvalue was clipped or the precision was not finite.
+        """
+        precision = tf.cast(precision, tf.float64)
+        d = tf.constant(self.map.sampler_prior_std(), dtype=tf.float64)
+        scaled = precision * d[:, None] * d[None, :]
+        scaled = 0.5 * (scaled + tf.linalg.matrix_transpose(scaled))
+        finite = tf.reduce_all(tf.math.is_finite(scaled), axis=(-2, -1))
+        eye = tf.eye(int(d.shape[0]), batch_shape=[1], dtype=tf.float64)
+        scaled = tf.where(finite[:, None, None], scaled, eye)
+
+        eigval, eigvec = tf.linalg.eigh(scaled)
+        self.log.info(
+            f"Whitening precision (prior units): {int(tf.reduce_sum(tf.cast(finite, tf.int32)))}"
+            f"/{int(finite.shape[0])} finite; eigenvalues min {float(tf.reduce_min(eigval)):.3g}, "
+            f"median {float(tf.reduce_mean(eigval)):.3g}, max {float(tf.reduce_max(eigval)):.3g}"
+        )
+        eigval_clipped = tf.clip_by_value(eigval, 1.0, 1e8)
+        clipped = tf.logical_or(
+            tf.reduce_any(eigval != eigval_clipped, axis=-1),
+            tf.logical_not(finite),
+        )
+
+        # Kept for `whitening.npz`, which records which SNe were regularised
+        self._whitening_diag = {
+            "clipped": clipped.numpy(),
+            "nonfinite": tf.logical_not(finite).numpy(),
+            "eig_min": eigval[:, 0].numpy(),
+            "eig_max": eigval[:, -1].numpy(),
+        }
+
+        inv_sqrt = tf.math.rsqrt(eigval_clipped)
+        scale = (d[:, None] * eigvec) * inv_sqrt[:, None, :]
+        inverse = (tf.linalg.matrix_transpose(eigvec) / inv_sqrt[:, :, None]) / d[
+            None, None, :
+        ]
+        dtype = loc.dtype
+        return loc, tf.cast(scale, dtype), tf.cast(inverse, dtype), clipped
+
+    def _init_whitening(self, position: tf.Tensor) -> tf.Tensor:
+        """Whiten HMC around the MAP with the Laplace covariance, return y.
+
+        Must run inside the valid-SN scope, with whitening off, so the Hessian
+        is taken in the coordinates the MAP was found in.
+
+        Args:
+            position: ``[walkers, sn, p]`` start, every walker at the MAP.
+
+        Returns:
+            The start in whitened coordinates: ``y = 0`` plus
+            ``init_dispersion`` standard deviations of jitter.
+        """
+        self.log.debug("Computing Laplace whitening")
+        loc = position[0]
+        precision = self._laplace_precision(position[:1])
+        loc, scale, inverse, clipped = self._whitening_from_precision(precision, loc)
+        self.map.set_whitening(loc, scale, inverse)
+        self._log_whitening(scale, clipped)
+        self._whitening_info = {
+            f"laplace_{k}": v for k, v in self._whitening_diag.items()
+        }
+        self._whitening_info["laplace_std"] = np.sqrt(
+            np.sum(np.square(scale.numpy()), axis=-1)
+        )
+
+        y = tf.zeros_like(position)
+        if self.init_dispersion > 0:
+            y = y + self.init_dispersion * self._init_noise(position)
+        return y
+
+    def _log_whitening(self, scale: tf.Tensor, clipped: tf.Tensor) -> None:
+        std = tf.sqrt(tf.reduce_sum(tf.square(scale), axis=-1))
+        converged = tf.convert_to_tensor(self.map.converged)[0]
+        n_clipped = int(tf.reduce_sum(tf.cast(clipped, tf.int32)))
+        self.log.info(
+            f"HMC whitening: {n_clipped}/{int(clipped.shape[0])} SNe regularised "
+            f"(eigenvalue clipped or Hessian not finite); mean per-parameter "
+            f"posterior std {tf.math.reduce_mean(std, axis=0).numpy()}"
+        )
+        if n_clipped and converged.shape[0] == clipped.shape[0]:
+            unconverged = int(
+                tf.reduce_sum(
+                    tf.cast(
+                        tf.logical_and(clipped, tf.logical_not(converged)), tf.int32
+                    )
+                )
+            )
+            self.log.debug(f"  of which MAP-unconverged: {unconverged}")
 
     def _sample_hmc(
         self,
@@ -2363,17 +2778,39 @@ class TFPosteriorModel(ks.Model):
         step: tf.Tensor,
         hmc_savepath: "Path | None",
     ) -> tf.Tensor:
+        """Run adaption, burn-in and the recorded run.
+
+        Returns:
+            The recorded run states ``[n_run_steps, n_walkers, sn, n_params]``
+            in sampler coordinates (unconstrained, and whitened when whitening is
+            on). Pass them through ``self.map.constrain`` for physical values.
+        """
         sampler_adaption = tfp.mcmc.NoUTurnSampler(
             target_log_prob_fn=self.unnormalized_posterior_log_prob,
             step_size=step,
             max_tree_depth=self.n_leapfrog_adaption,
             parallel_iterations=NPROC,
         )
+        first_steps, second_steps = self._adaption_window_steps()
         kernel_adaption = tfp.mcmc.DualAveragingStepSizeAdaptation(
             inner_kernel=sampler_adaption,
-            num_adaptation_steps=self.n_adaption_steps,
+            num_adaptation_steps=first_steps,
             target_accept_prob=self.target_acceptance_rate,
         )
+        # Second adaption window ("covariance"): a fresh adaptation in the
+        # re-whitened coordinates, where the old step size no longer applies.
+        kernel_adaption_cov = None
+        if second_steps:
+            kernel_adaption_cov = tfp.mcmc.DualAveragingStepSizeAdaptation(
+                inner_kernel=tfp.mcmc.NoUTurnSampler(
+                    target_log_prob_fn=self.unnormalized_posterior_log_prob,
+                    step_size=step,
+                    max_tree_depth=self.n_leapfrog_adaption,
+                    parallel_iterations=NPROC,
+                ),
+                num_adaptation_steps=second_steps,
+                target_accept_prob=self.target_acceptance_rate,
+            )
         # Burn-in and run both sample with the step size the adaption phase
         # converged to -- num_adaptation_steps=0 freezes it immediately, so
         # DualAveragingStepSizeAdaptation just forwards the inner NUTS
@@ -2417,36 +2854,72 @@ class TFPosteriorModel(ks.Model):
             )
 
         plan = self._hmc_resume_plan(
-            hmc_savepath, position, kernel_adaption, kernel_burnin, kernel_run
+            hmc_savepath,
+            position,
+            kernel_adaption,
+            kernel_adaption_cov,
+            kernel_burnin,
+            kernel_run,
         )
 
         if plan["skip_adaption"]:
             adaption_state = plan["adaption_state"]
             adaption_pkr = plan["adaption_pkr"]
         else:
-            adaption_state, adaption_pkr, adaption_trace, _ = self._run_sampling_phase(
-                phase="adaption",
-                kernel=kernel_adaption,
-                state=plan["adaption_state"],
-                total_steps=self.n_adaption_steps,
-                chunk_steps=self.n_adaption_chunk_steps,
-                thinning=0,
-                hmc_savepath=hmc_savepath,
-                pkr=plan["adaption_pkr"],
-                steps_done=plan["adaption_steps_done"],
-            )
-            # None when the adaption loop ran no chunks (already complete on
-            # resume): fall back to the restored results.
-            adaption_pkr = (
-                adaption_pkr if adaption_pkr is not None else plan["adaption_pkr"]
-            )
+            resume_second = plan["adaption_phase"] == "adaption_cov"
+            adaption_state = plan["adaption_state"]
+            adaption_pkr = plan["adaption_pkr"]
+            adaption_trace = None
+            if not resume_second:
+                adaption_state, adaption_pkr, adaption_trace, window = (
+                    self._run_sampling_phase(
+                        phase="adaption",
+                        kernel=kernel_adaption,
+                        state=adaption_state,
+                        total_steps=first_steps,
+                        chunk_steps=min(self.n_adaption_chunk_steps, first_steps),
+                        thinning=0,
+                        hmc_savepath=hmc_savepath,
+                        pkr=adaption_pkr,
+                        steps_done=plan["adaption_steps_done"],
+                        run_states=plan["adapt_states_seed"],
+                    )
+                )
+                # None when the adaption loop ran no chunks (already complete on
+                # resume): fall back to the restored results.
+                adaption_pkr = (
+                    adaption_pkr if adaption_pkr is not None else plan["adaption_pkr"]
+                )
+                if kernel_adaption_cov is not None:
+                    adaption_state = self._covariance_rewhiten(window, adaption_state)
+                    adaption_pkr = None
+                    adaption_trace = None
+            if kernel_adaption_cov is not None:
+                adaption_state, adaption_pkr, adaption_trace, _ = (
+                    self._run_sampling_phase(
+                        phase="adaption_cov",
+                        kernel=kernel_adaption_cov,
+                        state=adaption_state,
+                        total_steps=second_steps,
+                        chunk_steps=min(self.n_adaption_chunk_steps, second_steps),
+                        thinning=0,
+                        hmc_savepath=hmc_savepath,
+                        pkr=adaption_pkr if resume_second else None,
+                        steps_done=plan["adaption_steps_done"] if resume_second else 0,
+                    )
+                )
+                adaption_pkr = (
+                    adaption_pkr
+                    if adaption_pkr is not None
+                    else (plan["adaption_pkr"] if resume_second else None)
+                )
             # Reported before burn-in/run start, so a too-short
             # n_adaption_steps is visible here -- Ctrl+C now rather than
             # waiting through the whole (usually much longer) burn-in/run.
             # Skipped when resuming part-way through adaption (the trace is
             # then partial).
             full_adaption = adaption_trace is not None and (
-                int(adaption_trace[0].shape[0]) >= self.n_adaption_steps
+                int(adaption_trace[0].shape[0]) >= (second_steps or first_steps)
             )
             if full_adaption:
                 self.report_adaption_diagnostics(adaption_trace[7])
@@ -2497,7 +2970,9 @@ class TFPosteriorModel(ks.Model):
         # checkpoint); there are then no fresh diagnostics to report.
         if run_trace is not None:
             self.report_run_diagnostics(run_trace[1], run_trace[2], run_trace[3])
-        return self.map.constrain(all_states)
+        # Sampler (unconstrained, possibly whitened) coordinates: the caller
+        # recomputes diagnostics from these and then constrains them once.
+        return all_states
 
     def train_hmc(
         self,
@@ -2524,6 +2999,7 @@ class TFPosteriorModel(ks.Model):
                 )
                 return
         self.log.debug("Running HMC")
+        self._whitening_info: dict[str, Any] = {}
 
         initial_position, step_size = self._hmc_initial_position()
 
@@ -2587,22 +3063,33 @@ class TFPosteriorModel(ks.Model):
                 else tf.gather(step_size, valid_indices, axis=-2)
             )
 
-            samples = self._sample_hmc(position, step, hmc_ckpt_path)
+            # Whitening (when on) lives only for the scope of sampling and the
+            # recompute below, and is always turned back off, including on error.
+            try:
+                if self._whitened:
+                    position = self._init_whitening(position)
 
-            if self.sample_progress is not None:
-                self.sample_progress.close()
-            self.sample_progress = None
-            if self.summary_writer is not None:
-                self.summary_writer.close()
-            self.summary_writer = None
+                states = self._sample_hmc(position, step, hmc_ckpt_path)
 
-            # Free the (large) NUTS trajectory graph before the recompute
-            # passes below build their own, smaller trace.
-            clear_session()
+                if self.sample_progress is not None:
+                    self.sample_progress.close()
+                self.sample_progress = None
+                if self.summary_writer is not None:
+                    self.summary_writer.close()
+                self.summary_writer = None
 
-            log_prior, log_like, log_prob, zs = self._recompute_sample_diagnostics(
-                samples
-            )
+                # Free the (large) NUTS trajectory graph before the recompute
+                # passes below build their own, smaller trace.
+                clear_session()
+
+                # `states` are sampler coordinates; the recompute constrains
+                # them once (inside `call`), then they are stored constrained.
+                log_prior, log_like, log_prob, zs = self._recompute_sample_diagnostics(
+                    states
+                )
+                samples = self.map.constrain(states)
+            finally:
+                self.map.reset_whitening()
 
         if valid_indices is not None:
             samples = self._scatter_sn(
@@ -2654,6 +3141,8 @@ class TFPosteriorModel(ks.Model):
 
         if savepath is not None:
             self.save_checkpoint(hmc_savepath, save_hmc=True)
+            # Beside the final checkpoint, not in `hmc/`, which `clean` removes
+            self._save_whitening_info(savepath, valid_indices)
             # The full HMC result is now checkpointed -- drop the
             # intermediate per-chunk run state.
             shutil.rmtree(hmc_savepath / "run", ignore_errors=True)
