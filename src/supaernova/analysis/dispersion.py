@@ -35,9 +35,10 @@ class DispersionPlot(SpectraPlot):
     reduce: Literal["mean", "median", "max_central"] = "max_central"
     # Part of the "SNPAE Mask" (so also in "All Masks"). Branch+06 shallow-silicon
     # SNe (incl. 91T-like), measured from the
-    # data spectra themselves. "exclude" keeps only SNe measured as NOT shallow
-    # silicon, "only" keeps only shallow-silicon SNe. SNe with no usable
-    # spectrum near max light cannot be classified and are dropped either way.
+    # data spectra themselves. "exclude" masks only the SNe flagged shallow silicon
+    # (emulating a PAE trained without them): everything else is kept, including
+    # SNe with no usable spectrum near max light that cannot be classified.
+    # "only" keeps just the flagged SNe, so unclassifiable SNe are dropped.
     shallow_si: Literal["exclude", "only"] | None = None
     # Use the spectrum closest to max light, within this many rest-frame days
     shallow_si_max_phase: float = 5.0
@@ -601,11 +602,16 @@ class DispersionPlotter(Plotter):
             )
             is_shallow = is_shallow[pae_order]
             measured = measured[pae_order]
-            keep = measured & (is_shallow == (config.shallow_si == "only"))
+            flagged = measured & is_shallow
+            # "exclude" masks only the SNe flagged shallow (as a PAE trained without them would),
+            # keeping those measured as non-shallow AND those with no spectrum near max to measure.
+            # "only" needs the measurement, so it keeps just the flagged SNe.
+            keep = ~flagged if config.shallow_si == "exclude" else flagged
             print(
-                f"Shallow Si: {np.count_nonzero(measured & is_shallow)} shallow, "
+                f"Shallow Si: {np.count_nonzero(flagged)} shallow, "
                 f"{np.count_nonzero(measured & ~is_shallow)} not, "
-                f"{np.count_nonzero(~measured)} unmeasured (dropped)"
+                f"{np.count_nonzero(~measured)} unmeasured "
+                f"({'kept' if config.shallow_si == 'exclude' else 'dropped'})"
             )
             print("Shallow Si names", pae_names[measured & is_shallow])
             snpae_mask = snpae_mask & keep
