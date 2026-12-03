@@ -287,6 +287,11 @@ class NFlow(ModelStep[NFlowConfig]):
             self.model = self.model.__class__(self)
             history = self.model.train_model(savepath=savepath / str(i))
             val_loss = history.history["val_loss"][-1]
+            self.log.info(
+                f"{self.name}: ({i}/{self.repeats}) stopped after "
+                f"{len(history.history['loss'])}/{self.model.epochs} epochs, "
+                f"train loss {history.history['loss'][-1]:.4f}, val loss {val_loss:.4f}"
+            )
             if val_loss < best_loss:
                 best_model = self.model
                 best_loss = val_loss

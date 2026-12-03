@@ -23,6 +23,137 @@ if TYPE_CHECKING:
 NFLOWMODELSTEP: "NFlow"
 
 
+def build_flow_bijectors(
+    n_flow_latents: int,
+    n_layers: int,
+    n_hidden_units: int,
+    activation: "Callable[[tf.Tensor], tf.Tensor] | None",
+    *,
+    batch_normalisation: bool = False,
+    standardise: bool = False,
+    sinh_arcsinh: bool = False,
+    sas_scale: float = 1.0,
+    mean: "tf.Tensor | None" = None,
+    std: "tf.Tensor | None" = None,
+) -> "tuple[tfb.Chain, tfb.Chain]":
+    """Build the flow's bijector chain (u -> z) and the matching permutation chain.
+
+    The list order is z-side first: `Chain.inverse` (z -> u) applies `bijectors[0]` first.
+    With `standardise`, `Shift(mean) o Scale(std)` goes at the z end. With `sinh_arcsinh`,
+    a learnable SinhArcsinh on the first latent (ΔAᵥ) sits between that and the MAF layers.
+    The defaults add nothing, so the baseline chain (and its checkpoints) is unchanged.
+    """
+    if sinh_arcsinh and not standardise:
+        msg = "`sinh_arcsinh` needs `standardise`: ΔAᵥ is too small for arcsinh to do anything unscaled."
+        raise ValueError(msg)
+
+    permute = tf.constant(tf.roll(tf.range(n_flow_latents), shift=1, axis=0))
+    bijectors = []
+    permuters = []
+
+    if standardise:
+        if mean is None or std is None:
+            msg = "`standardise` needs the `mean` and `std` of the training latents."
+            raise ValueError(msg)
+        bijectors.append(
+            tfb.Shift(
+                tf.Variable(mean, trainable=False, name="NFlowMean"),
+                name="NFlowShift",
+            )
+        )
+        bijectors.append(
+            tfb.Scale(
+                tf.Variable(std, trainable=False, name="NFlowStd"),
+                name="NFlowScale",
+            )
+        )
+        if sinh_arcsinh:
+            # u -> z direction is Gaussian -> skewed/heavy-tailed, so skewness > 0 means a right tail.
+            # Parameters are k x their trainable variable, so Adam moves them k x faster
+            sas = tfb.SinhArcsinh(
+                skewness=tfp.util.TransformedVariable(
+                    0.0, tfb.Scale(sas_scale), name="NFlowSASSkew"
+                ),
+                tailweight=tfp.util.TransformedVariable(
+                    1.0,
+                    tfb.Chain([tfb.Softplus(), tfb.Scale(sas_scale)]),
+                    name="NFlowSASTail",
+                ),
+                name="NFlowSinhArcsinh",
+            )
+            bijectors.append(
+                tfb.Blockwise(
+                    [sas, tfb.Identity()],
+                    block_sizes=[1, n_flow_latents - 1],
+                    name="NFlowSASDeltaAv",
+                )
+            )
+
+    for n in range(n_layers):
+        if n > 0:
+            # First permute input dimensions
+            bijectors.append(
+                tfb.Permute(
+                    permutation=permute,
+                    name=f"NFlowPermute_{n}",
+                )
+            )
+            permuters.append(
+                tfb.Permute(
+                    permutation=permute,
+                    name=f"NFlowPermute_{n}",
+                )
+            )
+
+        # Then (optionally) apply batch normalisation
+        if batch_normalisation:
+            bijectors.append(
+                tfb.BatchNormalization(
+                    training=True,
+                    name=f"NFlowBatchNorm_{n}",
+                )
+            )
+
+        # Build an AutoregressiveNetwork
+        autoregressive_network = tfb.AutoregressiveNetwork(
+            params=2,
+            hidden_units=[n_hidden_units, n_hidden_units],
+            activation=activation,
+            use_bias=True,
+            name=f"NFlowARNetwork_{n}",
+        )
+
+        if standardise:
+            # Standardised latents are O(1), not the raw ~0.1, so default-initialised (glorot) MAF layers
+            # compound into a huge, unstable flow (NLL ~ 1e1-1e11, NaN within steps). Start each layer
+            # near identity by shrinking its shift/log-scale output layer.
+            autoregressive_network(tf.zeros((1, n_flow_latents)))  # builds the weights
+            output_layer = autoregressive_network._network.layers[-1]  # noqa: SLF001
+            output_layer.kernel.assign(output_layer.kernel * 0.01)
+
+        # Finally, pass to a Masked Autoregressive Flow
+        bijectors.append(
+            tfb.MaskedAutoregressiveFlow(
+                shift_and_log_scale_fn=autoregressive_network,
+                name=f"NFlowARFlow_{n}",
+            )
+        )
+
+    # Optionally apply one last batch normalisation layer
+    if batch_normalisation:
+        bijectors.append(
+            tfb.BatchNormalization(
+                training=True,
+                name="NFlowBatchNorm",
+            )
+        )
+
+    return (
+        tfb.Chain(bijectors, name="NFlowChain"),
+        tfb.Chain(permuters, name="NFlowPermute"),
+    )
+
+
 @ks.utils.register_keras_serializable("SuPAErnova")
 class TFNFlowModel(ks.Model):
     def __init__(
@@ -188,73 +319,32 @@ class TFNFlowModel(ks.Model):
 
     @override
     def build(self, input_shape: tf.TensorShape) -> None:
+        mean = std = None
+        if self.options.standardise:
+            # Fixed (non-trainable) training-set statistics; restored from the checkpoint on load
+            latents = tf.boolean_mask(self.train_latents, self.train_mask[:, 0])
+            mean = tf.reduce_mean(latents, axis=0)
+            std = tf.math.reduce_std(latents, axis=0)
+
+        bijectors, permute = build_flow_bijectors(
+            self.n_flow_latents,
+            self.n_layers,
+            self.n_hidden_units,
+            self.activation,
+            batch_normalisation=self.batch_normalisation,
+            standardise=self.options.standardise,
+            sinh_arcsinh=self.options.sinh_arcsinh and self.physical_latents,
+            sas_scale=self.options.sinh_arcsinh_lr_scale,
+            mean=mean,
+            std=std,
+        )
+        self.permute = permute
+
         gaussian = tfd.MultivariateNormalDiag(
             loc=tf.zeros(self.n_flow_latents),
             scale_diag=tf.ones(self.n_flow_latents),
             name="NFlowGaussian",
         )
-
-        permute = tf.constant(tf.roll(tf.range(self.n_flow_latents), shift=1, axis=0))
-        bijectors = []
-        permuters = []
-
-        for n in range(self.n_layers):
-            if n > 0:
-                # First permute input dimensions
-                bijectors.append(
-                    tfb.Permute(
-                        permutation=permute,
-                        name=f"NFlowPermute_{n}",
-                    )
-                )
-                permuters.append(
-                    tfb.Permute(
-                        permutation=permute,
-                        name=f"NFlowPermute_{n}",
-                    )
-                )
-
-            # Then (optionally) apply batch normalisation
-            if self.batch_normalisation:
-                bijectors.append(
-                    tfb.BatchNormalization(
-                        training=True,
-                        name=f"NFlowBatchNorm_{n}",
-                    )
-                )
-
-            # Build an AutoregressiveNetwork
-            autoregressive_network = tfb.AutoregressiveNetwork(
-                params=2,
-                hidden_units=[self.n_hidden_units, self.n_hidden_units],
-                activation=self.activation,
-                use_bias=True,
-                name=f"NFlowARNetwork_{n}",
-            )
-
-            # Finally, pass to a Masked Autoregressive Flow
-            bijectors.append(
-                tfb.MaskedAutoregressiveFlow(
-                    shift_and_log_scale_fn=autoregressive_network,
-                    name=f"NFlowARFlow_{n}",
-                )
-            )
-
-        # Optionally apply one last batch normalisation layer
-        if self.batch_normalisation:
-            bijectors.append(
-                tfb.BatchNormalization(
-                    training=True,
-                    name="NFlowBatchNorm",
-                )
-            )
-
-        bijectors = tfb.Chain(
-            bijectors,
-            name="NFlowChain",
-        )
-        self.permute = tfb.Chain(permuters, name="NFlowPermute")
-
         self.flow = tfd.TransformedDistribution(
             distribution=gaussian,
             bijector=bijectors,

@@ -111,6 +111,15 @@ class NFlowConfig(BackendConfig):
 
     batch_normalisation: bool = False
     stablised: bool = False
+    # Standardise the latents (fixed mean/std from the training SNe) before the flow
+    standardise: bool = False
+    # Learnable sinh-arcsinh (skew + tail weight) on ΔAᵥ, before the MAF layers. Needs `standardise`
+    # and `physical_latents`. Only ΔAᵥ is touched: the PAE can't reshape its (dust-like, skewed) distribution.
+    sinh_arcsinh: bool = False
+    # The sinh-arcsinh parameters (skewness, tail weight) are scaled by this, which under Adam is the
+    # same as a `sinh_arcsinh_lr_scale` x larger learning rate for just those two parameters. At the
+    # flow's lr (1e-5) they can otherwise only move ~1 in 100k steps, leaving the skew unconverged.
+    sinh_arcsinh_lr_scale: PositiveFloat = 1.0
 
     min_redshift: float | None = None
     max_redshift: float | None = None
