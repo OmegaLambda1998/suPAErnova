@@ -201,6 +201,9 @@ class PosteriorConfig(BackendConfig):
     n_delta_av_chains: int
     # - HMC -
     n_leapfrog_adaption: PositiveInt
+    # Max tree depth of the second (post covariance-whitening) adaption window;
+    # None -> same as `n_leapfrog_adaption`.
+    n_leapfrog_adaption_cov: PositiveInt | None = None
     n_leapfrog_burnin: PositiveInt
     n_leapfrog_run: PositiveInt
     n_run_steps: PositiveInt
@@ -241,6 +244,10 @@ class PosteriorConfig(BackendConfig):
     # Walker start jitter, in standard deviations of the whitened frame (or in
     # step sizes for "min" / "max" / "shift"). 0 starts every walker at the MAP.
     init_dispersion: NonNegativeFloat = 1.0
+    # The Laplace Hessian is taken by central differences of the gradient (the
+    # model's second derivatives are non-finite). `laplace_chunk` SNe are
+    # processed at a time to bound memory (0 = all at once).
+    laplace_chunk: NonNegativeInt = 0
     fractional_error: bool = True
     weighted_error: bool = True
     measurement_error: bool = True

@@ -178,6 +178,7 @@ class TFPosteriorModel(ks.Model):
         self.step_size_scale = self.options.step_size_scale
         self.covariance_window: float = self.options.covariance_window
         self.init_dispersion: float = self.options.init_dispersion
+        self.laplace_chunk: int = self.options.laplace_chunk
         # Whitened step size: NUTS starts every coordinate at this fraction of a
         # posterior standard deviation and dual averaging adapts from there
         self.whitened_step_size: float = 0.5
@@ -224,9 +225,13 @@ class TFPosteriorModel(ks.Model):
         # HMC Variables
 
         self.n_leapfrog_adaption: int = self.options.n_leapfrog_adaption
+        self.n_leapfrog_adaption_cov: int = (
+            self.options.n_leapfrog_adaption_cov or self.n_leapfrog_adaption
+        )
         self.n_leapfrog_burnin: int = self.options.n_leapfrog_burnin
         self.n_leapfrog_run: int = self.options.n_leapfrog_run
         max_leapfrog_adaption = (2**self.n_leapfrog_adaption) - 1
+        max_leapfrog_adaption_cov = (2**self.n_leapfrog_adaption_cov) - 1
         max_leapfrog_burnin = (2**self.n_leapfrog_burnin) - 1
         max_leapfrog_run = (2**self.n_leapfrog_run) - 1
 
@@ -243,13 +248,16 @@ class TFPosteriorModel(ks.Model):
         if isinstance(self.n_adaption_steps, float):
             self.n_adaption_steps = int(self.n_run_steps * self.n_adaption_steps)
 
+        first_steps, second_steps = self._adaption_window_steps()
         self.max_samples: int = int(
-            max_leapfrog_adaption * self.n_adaption_steps
+            max_leapfrog_adaption * first_steps
+            + max_leapfrog_adaption_cov * second_steps
             + max_leapfrog_burnin * self.n_burnin_steps
             + max_leapfrog_run * self.n_run_steps
         )
 
         self.max_tree_depth_adaption: int = (2**self.n_leapfrog_adaption) - 1
+        self.max_tree_depth_adaption_cov: int = (2**self.n_leapfrog_adaption_cov) - 1
         self.max_tree_depth_burnin: int = (2**self.n_leapfrog_burnin) - 1
         self.max_tree_depth_run: int = (2**self.n_leapfrog_run) - 1
 
@@ -656,67 +664,74 @@ class TFPosteriorModel(ks.Model):
             yield None
         else:
             valid_indices = tf.where(valid_sn)[:, 0]
-
-            sn_attrs = (
-                "data_time",
-                "data_amplitude",
-                "data_sigma",
-                "data_wavelength",
-                "data_throughput",
-                "data_effective_wavelength",
-                "data_spectra_mask",
-                "data_phot_mask",
-                "data_mask",
-                "sn_mask",
-                "spec_mask",
-                "wl_mask",
-                "sigma_recon",
-            )
-            originals = {attr: getattr(self, attr) for attr in sn_attrs}
-            original_cached_amp = self.cached_amp
-            original_cached_sigma = self.cached_sigma
-            original_sn_dim = self.sn_dim
-
-            map_value_attrs = ("u_delta_av", "delta_m", "delta_p", "bias")
-            map_originals = {attr: getattr(self.map, attr) for attr in map_value_attrs}
-            original_map_sn_dim = self.map.sn_dim
-
-            try:
-                for attr in sn_attrs:
-                    setattr(
-                        self, attr, tf.gather(originals[attr], valid_indices, axis=0)
-                    )
-                self.cached_amp = tuple(
-                    tf.gather(t, valid_indices, axis=0) for t in original_cached_amp
-                )
-                self.cached_sigma = tuple(
-                    tf.gather(t, valid_indices, axis=0) for t in original_cached_sigma
-                )
-                self.sn_dim = int(valid_indices.shape[0])
-
-                for attr in map_value_attrs:
-                    value = map_originals[attr]
-                    setattr(
-                        self.map,
-                        attr,
-                        types.SimpleNamespace(
-                            current=tf.gather(value.current, valid_indices, axis=1),
-                            best=tf.gather(value.best, valid_indices, axis=1),
-                        ),
-                    )
-                self.map.sn_dim = self.sn_dim
-
+            with self._restricted_to_sn(valid_indices):
                 yield valid_indices
-            finally:
-                for attr in sn_attrs:
-                    setattr(self, attr, originals[attr])
-                self.cached_amp = original_cached_amp
-                self.cached_sigma = original_cached_sigma
-                self.sn_dim = original_sn_dim
 
-                for attr in map_value_attrs:
-                    setattr(self.map, attr, map_originals[attr])
-                self.map.sn_dim = original_map_sn_dim
+    @contextlib.contextmanager
+    def _restricted_to_sn(self, valid_indices: tf.Tensor) -> "Iterator[tf.Tensor]":
+        """Temporarily shrink every sn_dim-indexed attribute to ``valid_indices``.
+
+        The indices are relative to the current (possibly already restricted)
+        SN axis, so scopes nest.
+        """
+        sn_attrs = (
+            "data_time",
+            "data_amplitude",
+            "data_sigma",
+            "data_wavelength",
+            "data_throughput",
+            "data_effective_wavelength",
+            "data_spectra_mask",
+            "data_phot_mask",
+            "data_mask",
+            "sn_mask",
+            "spec_mask",
+            "wl_mask",
+            "sigma_recon",
+        )
+        originals = {attr: getattr(self, attr) for attr in sn_attrs}
+        original_cached_amp = self.cached_amp
+        original_cached_sigma = self.cached_sigma
+        original_sn_dim = self.sn_dim
+
+        map_value_attrs = ("u_delta_av", "delta_m", "delta_p", "bias")
+        map_originals = {attr: getattr(self.map, attr) for attr in map_value_attrs}
+        original_map_sn_dim = self.map.sn_dim
+
+        try:
+            for attr in sn_attrs:
+                setattr(self, attr, tf.gather(originals[attr], valid_indices, axis=0))
+            self.cached_amp = tuple(
+                tf.gather(t, valid_indices, axis=0) for t in original_cached_amp
+            )
+            self.cached_sigma = tuple(
+                tf.gather(t, valid_indices, axis=0) for t in original_cached_sigma
+            )
+            self.sn_dim = int(valid_indices.shape[0])
+
+            for attr in map_value_attrs:
+                value = map_originals[attr]
+                setattr(
+                    self.map,
+                    attr,
+                    types.SimpleNamespace(
+                        current=tf.gather(value.current, valid_indices, axis=1),
+                        best=tf.gather(value.best, valid_indices, axis=1),
+                    ),
+                )
+            self.map.sn_dim = self.sn_dim
+
+            yield valid_indices
+        finally:
+            for attr in sn_attrs:
+                setattr(self, attr, originals[attr])
+            self.cached_amp = original_cached_amp
+            self.cached_sigma = original_cached_sigma
+            self.sn_dim = original_sn_dim
+
+            for attr in map_value_attrs:
+                setattr(self.map, attr, map_originals[attr])
+            self.map.sn_dim = original_map_sn_dim
 
     def _scatter_sn(
         self,
@@ -1808,8 +1823,22 @@ class TFPosteriorModel(ks.Model):
         tf.Tensor,
         tf.Tensor,
         tf.Tensor,
+        tf.Tensor,
+        tf.Tensor,
+        tf.Tensor,
+        tf.Tensor,
+        tf.Tensor,
+        tf.Tensor,
+        tf.Tensor,
     ]:
         lp_min, lp_mean, lp_max = _finite_reduce(pkr.inner_results.target_log_prob)
+        # The kernel only carries the (Jacobian-adjusted) posterior, so one extra
+        # forward pass per step recovers the likelihood and prior separately.
+        log_prior, log_like, _ = self.unnormalized_posterior_log_prob(
+            _state, additional_outputs=True
+        )
+        prior_min, prior_mean, prior_max = _finite_reduce(log_prior)
+        like_min, like_mean, like_max = _finite_reduce(log_like)
         return (
             pkr.new_step_size,
             pkr.inner_results.reach_max_depth,
@@ -1825,6 +1854,16 @@ class TFPosteriorModel(ks.Model):
             # During adaption `new_step_size` is the noisy dual-averaging
             # iterate; this is the averaged step that burn-in/run freeze to.
             tf.exp(pkr.log_averaging_step),
+            # Leapfrog steps in this iteration's trajectory (2**depth - 1), per
+            # chain. Unlike the saturation rate this shows how deep trees
+            # actually go, which is what `n_leapfrog_*` should be tuned against.
+            tf.cast(pkr.inner_results.leapfrogs_taken, tf.float32),
+            prior_min,
+            prior_mean,
+            prior_max,
+            like_min,
+            like_mean,
+            like_max,
         )
 
     def _emit_sample_summaries(self, trace: "Sequence[tf.Tensor]") -> None:
@@ -1843,11 +1882,25 @@ class TFPosteriorModel(ks.Model):
             "samples/samples/mean_log_prob": trace[5],
             "samples/samples/max_log_prob": trace[6],
             "hmc/averaged_step_size": _reduce_trailing(trace[7]),
+            "samples/samples/min_log_prior": trace[9],
+            "samples/samples/mean_log_prior": trace[10],
+            "samples/samples/max_log_prior": trace[11],
+            "samples/samples/min_log_like": trace[12],
+            "samples/samples/mean_log_like": trace[13],
+            "samples/samples/max_log_like": trace[14],
+            "hmc/mean_leapfrogs": _reduce_trailing(trace[8]),
+            "hmc/max_leapfrogs": tf.reduce_max(tf.reshape(trace[8], [n, -1]), axis=-1),
         }
 
         if self.summary_writer is not None:
             with self.summary_writer.as_default():
                 for i in range(n):
+                    depth = tf.math.log(
+                        tf.reshape(trace[8][i], [-1]) + 1.0
+                    ) / tf.math.log(2.0)
+                    tf.summary.histogram(
+                        "hmc/tree_depth", depth, step=self.hmc_step + i
+                    )
                     for tag, values in series.items():
                         base = (
                             self.hmc_step
@@ -2476,6 +2529,19 @@ class TFPosteriorModel(ks.Model):
                 "naturally. Consider increasing n_leapfrog_run."
             )
 
+    def report_tree_depth(self, leapfrogs: tf.Tensor) -> None:
+        """Log the run-phase tree-depth distribution to guide `n_leapfrog_run`."""
+        depth = np.ceil(np.log2(np.asarray(leapfrogs).reshape(-1) + 1.0)).astype(int)
+        counts = np.bincount(depth, minlength=self.n_leapfrog_run + 1)
+        frac = counts / counts.sum()
+        hist = ", ".join(f"{d}: {f:.1%}" for d, f in enumerate(frac) if f > 0)
+        p99 = int(np.percentile(depth, 99))
+        self.log.info(
+            f"HMC run-phase tree depth (fraction of steps; cap {self.n_leapfrog_run}): "
+            f"{hist}. 99th percentile depth {p99} "
+            f"(a cap of {p99 + 1} would truncate <1% of steps)."
+        )
+
     def _hmc_initial_position(self) -> tuple[tf.Tensor, tf.Tensor]:
         """Build the per-(walker, SN) start position and step size for HMC.
 
@@ -2575,9 +2641,10 @@ class TFPosteriorModel(ks.Model):
     def _laplace_precision(self, position: tf.Tensor) -> tf.Tensor:
         """Per-SN negative Hessian of the HMC target, in sampler coordinates.
 
-        SNe are independent, so row ``j`` of every SN's Hessian is the
-        gradient of the summed ``∂ log p / ∂u_j`` over SNe: ``p + 1`` backward
-        passes for all SNe at once.
+        SNe are independent, so row ``j`` of every SN's Hessian needs only a
+        derivative of the summed target over SNe. The SNe are processed in
+        chunks of ``laplace_chunk`` (the target is restricted to each chunk), so
+        peak memory is set by the chunk, not the SN count.
 
         Args:
             position: ``[1, sn, p]`` start (the MAP) with whitening off.
@@ -2587,54 +2654,27 @@ class TFPosteriorModel(ks.Model):
             target (or its derivative) is.
         """
         position = tf.convert_to_tensor(position)
-        n_params = int(position.shape[-1])
-        with tf.GradientTape(persistent=True) as outer:
-            outer.watch(position)
-            with tf.GradientTape() as inner:
-                inner.watch(position)
-                log_prob = self.unnormalized_posterior_log_prob(position)
-                total = tf.reduce_sum(
-                    tf.where(
-                        tf.math.is_finite(log_prob), log_prob, tf.zeros_like(log_prob)
-                    )
+        n_sn = int(position.shape[-2])
+        chunk = n_sn if self.laplace_chunk <= 0 else min(self.laplace_chunk, n_sn)
+        parts = []
+        for start in range(0, n_sn, chunk):
+            idx = tf.range(start, min(start + chunk, n_sn))
+            with self._restricted_to_sn(idx):
+                parts.append(
+                    self._finite_difference_hessian(tf.gather(position, idx, axis=-2))
                 )
-            grad = inner.gradient(total, position)
-            rows = [
-                outer.gradient(
-                    tf.reduce_sum(grad[..., j]),
-                    position,
-                    unconnected_gradients=tf.UnconnectedGradients.ZERO,
+        hessian = tf.concat(parts, axis=0)
+        n_finite = int(
+            tf.reduce_sum(
+                tf.cast(
+                    tf.reduce_all(tf.math.is_finite(hessian), axis=(-2, -1)), tf.int32
                 )
-                for j in range(n_params)
-            ]
-        del outer
-        hessian = tf.stack(rows, axis=-2)[0]
-
-        # Second derivatives through the model can be non-finite even where the
-        # first derivatives are fine, so fall back, per SN, to central differences
-        # of the first-order gradient.
-        finite = tf.reduce_all(tf.math.is_finite(hessian), axis=(-2, -1))
-        grad_finite = tf.reduce_all(tf.math.is_finite(grad[0]), axis=-1)
-        self.log.info(
-            f"Laplace Hessian: {int(tf.reduce_sum(tf.cast(finite, tf.int32)))}"
-            f"/{int(finite.shape[0])} SNe finite from autodiff "
-            f"({int(tf.reduce_sum(tf.cast(grad_finite, tf.int32)))} with a finite gradient)"
+            )
         )
-        if not bool(tf.reduce_all(finite)):
-            fd = self._finite_difference_hessian(position)
-            hessian = tf.where(finite[:, None, None], hessian, fd)
-            n_fd = int(
-                tf.reduce_sum(
-                    tf.cast(
-                        tf.reduce_all(tf.math.is_finite(hessian), axis=(-2, -1)),
-                        tf.int32,
-                    )
-                )
-            )
-            self.log.info(
-                f"Laplace Hessian: {n_fd}/{int(finite.shape[0])} SNe finite after "
-                "the finite-difference fallback"
-            )
+        self.log.info(
+            f"Laplace Hessian (finite differences, chunks of {chunk} SNe): "
+            f"{n_finite}/{n_sn} SNe finite"
+        )
         return -hessian
 
     def _target_gradient(self, position: tf.Tensor) -> tf.Tensor:
@@ -2654,7 +2694,7 @@ class TFPosteriorModel(ks.Model):
 
         The step is 1% of each parameter's prior scale. Row ``j`` perturbs
         parameter ``j`` of every SN at once, which is exact since SNe are
-        independent.
+        independent. Costs ``2p`` gradient passes and no second-order graph.
         """
         n_params = int(position.shape[-1])
         step = 0.01 * tf.constant(self.map.sampler_prior_std(), dtype=position.dtype)
@@ -2664,7 +2704,9 @@ class TFPosteriorModel(ks.Model):
             up = self._target_gradient(position + shift)
             down = self._target_gradient(position - shift)
             rows.append((up - down) / (2.0 * step[j]))
-        return tf.stack(rows, axis=-2)[0]
+        hessian = tf.stack(rows, axis=-2)[0]
+        # Central differences of a gradient are only symmetric up to noise
+        return 0.5 * (hessian + tf.linalg.matrix_transpose(hessian))
 
     def _whitening_from_precision(
         self, precision: tf.Tensor, loc: tf.Tensor
@@ -2805,7 +2847,7 @@ class TFPosteriorModel(ks.Model):
                 inner_kernel=tfp.mcmc.NoUTurnSampler(
                     target_log_prob_fn=self.unnormalized_posterior_log_prob,
                     step_size=step,
-                    max_tree_depth=self.n_leapfrog_adaption,
+                    max_tree_depth=self.n_leapfrog_adaption_cov,
                     parallel_iterations=NPROC,
                 ),
                 num_adaptation_steps=second_steps,
@@ -2970,6 +3012,7 @@ class TFPosteriorModel(ks.Model):
         # checkpoint); there are then no fresh diagnostics to report.
         if run_trace is not None:
             self.report_run_diagnostics(run_trace[1], run_trace[2], run_trace[3])
+            self.report_tree_depth(run_trace[8])
         # Sampler (unconstrained, possibly whitened) coordinates: the caller
         # recomputes diagnostics from these and then constrains them once.
         return all_states
