@@ -76,7 +76,6 @@ class Posterior(ModelStep[PosteriorConfig]):
         self.tolerance: float = self.options.tolerance
         self.target_acceptance_rate: float = self.options.target_acceptance_rate
         self.random_initial_positions: bool = self.options.random_initial_positions
-        self.legacy_path: tuple[Path] | None = self.options.legacy
 
         self.fractional_error: bool = self.options.fractional_error
         self.weighted_error: bool = self.options.weighted_error
@@ -85,7 +84,6 @@ class Posterior(ModelStep[PosteriorConfig]):
             self.options.reconstruction_error
         )
 
-        self.bounded_u_latents: bool = self.options.bounded_u_latents
         self.generalised_u_latents: float = self.options.generalised_u_latents
         self.u_delta_av_min: float = self.options.u_delta_av_min
         self.u_delta_av_max: float = self.options.u_delta_av_max
@@ -177,11 +175,9 @@ class Posterior(ModelStep[PosteriorConfig]):
             "sn_dim",
             "spec_dim",
             "wl_dim",
-            "step_sizes",
             "model",
             "map_stage_init",
             "map_stage_constant",
-            "map_stage_legacy",
             "map_stage_random",
             "map_stage_delta_m",
             "map_stage_delta_av",
@@ -248,15 +244,12 @@ class Posterior(ModelStep[PosteriorConfig]):
         self.spec_dim: int
         self.wl_dim: int
 
-        self.step_sizes: dict[str, npt.NDArray[np.float64]]
-
         self.model: PosteriorModel
 
         # MAP Stages
         self.map_stage_setup: PosteriorMAPStage
         self.map_stage_init: PosteriorMAPStage
         self.map_stage_constant: PosteriorMAPStage
-        self.map_stage_legacy: PosteriorMAPStage | None
         self.map_stage_random: PosteriorMAPStage
         self.map_stage_delta_m: PosteriorMAPStage
         self.map_stage_delta_av: PosteriorMAPStage
@@ -378,8 +371,29 @@ class Posterior(ModelStep[PosteriorConfig]):
         self.spec_dim = data.spec_dim
         self.wl_dim = data.wl_dim
 
+        # --- ΔM Support ---
+        # Largest |ΔM| the PAE encoder produced on the training SNe. ΔM is trained to stay
+        # near zero, so a posterior ΔM beyond this is the decoder being extrapolated
+        # (None without physical latents)
+        self.delta_m_support: float | None = None
+        if pae.model.physical_latents:
+            train_mask = self.pae.stage.train_mask
+            train_sn_mask = self.pae.stage.train_sn_mask
+            train_spec_mask = self.pae.stage.train_spec_mask
+            train_wl_mask = self.pae.stage.train_wl_mask
+            train_mask_sn = np.any(
+                np.any(
+                    train_mask & train_wl_mask & train_spec_mask & train_sn_mask,
+                    axis=-1,
+                ),
+                axis=-1,
+            )
+            train_latents = pae.stages["train"][str(pae.model.stage.stage)].latents
+            self.delta_m_support = float(
+                np.max(np.abs(train_latents[train_mask_sn, -2]))
+            )
+
         self.u_latent_bounds = {}
-        self.step_sizes = {}
         self.recon_error = {}
         self.recon_error_centers = {}
         for subset in self.subsets:
@@ -416,41 +430,6 @@ class Posterior(ModelStep[PosteriorConfig]):
             u_latents_max = np.max(u_latents_max)
             u_latents_bounds = (u_latents_min, u_latents_max)
             self.u_latent_bounds[subset] = u_latents_bounds
-
-            # --- Step Sizes ---
-            pae_subset = pae.stages[subset][str(pae.model.stage.stage)]
-            z_latents = pae_subset.latents
-            zs = z_latents[..., :-2] if self.pae.physical_latents else z_latents
-            u_latents = self.nflow.z_to_u(zs, permute=True)
-            mask = getattr(self.pae.stage, f"{subset}_mask")
-            sn_mask = getattr(self.pae.stage, f"{subset}_sn_mask")
-            spec_mask = getattr(self.pae.stage, f"{subset}_spec_mask")
-            wl_mask = getattr(self.pae.stage, f"{subset}_wl_mask")
-            mask_sn = np.any(
-                np.any(mask & wl_mask & spec_mask & sn_mask, axis=-1), axis=-1
-            )
-            step_sizes = []
-            if self.train_delta_m:
-                if pae.model.physical_latents:
-                    delta_m = z_latents[..., -2:-1]
-                    delta_m_step_size = np.std(delta_m[mask_sn], axis=0)
-                else:
-                    delta_m_step_size = np.array(self.delta_m_std)
-                step_sizes.append(delta_m_step_size)
-            if self.train_delta_p:
-                if pae.model.physical_latents:
-                    delta_p = z_latents[..., -1:]
-                    delta_p_step_size = np.std(delta_p[mask_sn], axis=0)
-                else:
-                    delta_p_step_size = np.array(self.delta_p_std)
-                step_sizes.append(delta_p_step_size)
-            if self.train_bias:
-                bias_step_size = np.array(self.bias_std)
-                step_sizes.append(bias_step_size)
-            u_latent_step_size = np.std(u_latents[mask_sn], axis=0)
-            step_sizes.append(u_latent_step_size)
-            step_sizes = np.concatenate(step_sizes, axis=-1)
-            self.step_sizes[subset] = step_sizes
 
             # --- Reconstruction Error ---
             stage = self.pae.stage
@@ -543,24 +522,6 @@ class Posterior(ModelStep[PosteriorConfig]):
         )
         i += 1
 
-        if self.legacy_path is not None:
-            self.map_stage_legacy = PosteriorMAPStage.model_validate(
-                {
-                    "stage": i,
-                    "name": "legacy",
-                    "fname": "legacy",
-                    "n_chains": 1,
-                    "init_u_delta_av": "constant",
-                    "init_latents": "u_constant",
-                    "init_delta_av": "legacy",
-                    "init_delta_m": "legacy",
-                    "init_delta_p": "legacy",
-                    "init_bias": "constant",
-                }
-            )
-            i += 1
-        else:
-            self.map_stage_legacy = None
         self.map_stage_random = PosteriorMAPStage.model_validate(
             {
                 "stage": i,
@@ -611,7 +572,6 @@ class Posterior(ModelStep[PosteriorConfig]):
 
         self.map_stages = (
             [self.map_stage_setup, self.map_stage_init, self.map_stage_constant]
-            + ([self.map_stage_legacy] if self.map_stage_legacy is not None else [])
             + [
                 self.map_stage_random,
                 self.map_stage_delta_av,
@@ -751,7 +711,6 @@ class Posterior(ModelStep[PosteriorConfig]):
                 hmc_results = {
                     "samples": samples,
                     "r_hat": model.r_hat.numpy(),
-                    # "step_sizes_final": model.hmc.step_sizes_final.numpy(),
                     # "is_accepted": model.hmc.is_accepted.numpy(),
                     "delta_m": delta_m,
                     "delta_p": delta_p,
@@ -1020,6 +979,7 @@ class Posterior(ModelStep[PosteriorConfig]):
             ),
             min_phase=train.min_phase,
             max_phase=train.max_phase,
+            delta_m_support=train.delta_m_support,
             u_latent_bounds=(
                 min(train.u_latent_bounds[0], test.u_latent_bounds[0]),
                 max(train.u_latent_bounds[-1], test.u_latent_bounds[-1]),
@@ -2861,16 +2821,27 @@ class PosteriorStep(Model[PosteriorStepConfig, Posterior]):
                     model = variant.models[subset][str(seed)]
                     results = variant.results[subset][str(seed)]
 
-                    self.r_hat[f"{subset}_{seed}_{model.name}"] = {}
-                    self.r_hat[f"{subset}_{seed}_{model.name}"]["min"] = np.min(
-                        results.hmc.r_hat, axis=0
-                    ).tolist()
-                    self.r_hat[f"{subset}_{seed}_{model.name}"]["median"] = np.median(
-                        results.hmc.r_hat, axis=0
-                    ).tolist()
-                    self.r_hat[f"{subset}_{seed}_{model.name}"]["max"] = np.max(
-                        results.hmc.r_hat, axis=0
-                    ).tolist()
+                    # Aggregate over SNe whose chains are finite: one NaN SN would
+                    # otherwise turn every min/median/max into NaN.
+                    r_hat = np.asarray(results.hmc.r_hat, dtype=float)
+                    r_hat = r_hat.reshape(r_hat.shape[0], -1)
+                    finite_sn = np.all(np.isfinite(r_hat), axis=-1)
+                    good = r_hat[finite_sn]
+                    stats = {
+                        "n_sn": int(r_hat.shape[0]),
+                        "n_nonfinite": int((~finite_sn).sum()),
+                    }
+                    for name, fn in (
+                        ("min", np.min),
+                        ("median", np.median),
+                        ("max", np.max),
+                    ):
+                        stats[name] = (
+                            fn(good, axis=0).tolist()
+                            if good.shape[0]
+                            else [None] * r_hat.shape[-1]
+                        )
+                    self.r_hat[f"{subset}_{seed}_{model.name}"] = stats
 
                     data = model.data
                     input_mask = model.data_mask
@@ -2940,9 +2911,8 @@ class PosteriorStep(Model[PosteriorStepConfig, Posterior]):
         self.plot_opts = {}
         super().analyse(*args, **kwargs)
         r_hat_path = self.paths.plots / "r_hat.json"
-        if not r_hat_path.exists() or self.force:
-            with r_hat_path.open("w") as io:
-                json.dump(self.r_hat, io)
+        with r_hat_path.open("w") as io:
+            json.dump(self.r_hat, io)
         if len(self.variants) > 1 and (
             not all(variant.analysis.skip for variant in self.variants.values())
         ):

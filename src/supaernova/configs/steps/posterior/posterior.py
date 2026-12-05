@@ -26,7 +26,7 @@ from supaernova.configs.steps.models import BackendConfig, ModelConfig
 from supaernova.configs.steps.nflow import NFlowStepConfig
 from supaernova.configs.steps.pae import PAEStepConfig
 
-type InitPreset = Literal["initial", "current", "best", "legacy"]
+type InitPreset = Literal["initial", "current", "best"]
 type InitULatents = Literal["u_random", "u_constant"]
 type InitZLatents = Literal["z_random", "z_data", "z_constant"]
 type InitLatents = InitPreset | InitULatents | InitZLatents
@@ -225,24 +225,11 @@ class PosteriorConfig(BackendConfig):
     log_likelihood_scale: PositiveFloat = 1.0
     log_likelihood_spec_sum: bool = False
     log_likelihood_sum: bool = False
-    # How the HMC start position and step size are chosen:
-    #  - "min" / "max" / "shift": per-parameter step sizes from the MAP fit
-    #    (the minimum / maximum of the configured and observed spread, or the
-    #    MAP shift). Every SN's chains share the same parameter scales.
-    #  - "laplace": whiten the sampler's coordinates per SN with the Cholesky-like
-    #    factor of the Laplace (MAP Hessian) covariance, so NUTS works in a
-    #    frame where each posterior is roughly standard normal. Equivalent to a
-    #    dense per-SN mass matrix.
-    #  - "covariance": as "laplace", then re-whiten from the samples of the first
-    #    `covariance_window` fraction of adaption and finish adaption there.
-    step_size_scale: Literal["min", "max", "shift", "laplace", "covariance"] = (
-        "covariance"
-    )
-    # Fraction of `n_adaption_steps` spent in the Laplace-whitened frame before
-    # `step_size_scale = "covariance"` re-whitens from the samples.
+    # The sampler works per SN in a whitened frame: it starts from the Cholesky-like factor of the Laplace (MAP
+    # Hessian) covariance (a dense per-SN mass matrix), then re-whitens from the samples of the first
+    # `covariance_window` fraction of adaption and finishes adaption there.
     covariance_window: Annotated[float, Field(gt=0, lt=1)] = 0.4
-    # Walker start jitter, in standard deviations of the whitened frame (or in
-    # step sizes for "min" / "max" / "shift"). 0 starts every walker at the MAP.
+    # Walker start jitter, in standard deviations of the whitened frame. 0 starts every walker at the MAP.
     init_dispersion: NonNegativeFloat = 1.0
     # The Laplace Hessian is taken by central differences of the gradient (the
     # model's second derivatives are non-finite). `laplace_chunk` SNe are
@@ -252,7 +239,6 @@ class PosteriorConfig(BackendConfig):
     weighted_error: bool = True
     measurement_error: bool = True
     reconstruction_error: Literal["train", "test", "combined", "match"] = "combined"
-    bounded_u_latents: bool = False
     generalised_u_latents: float = 1
     # --- Optional ---
     debug: bool = False
@@ -263,7 +249,6 @@ class PosteriorConfig(BackendConfig):
     test_subset: bool = True
     subset: Literal["train", "test"] = "train"
     save_best: bool = False
-    legacy: tuple[Path, ...] | None = None
 
     min_redshift: float | None = None
     max_redshift: float | None = None
@@ -302,15 +287,12 @@ class PosteriorConfig(BackendConfig):
     # Scale applied to the negative log-probability minimised by L-BFGS.
     # `tolerance` is compared against the gradient of this scaled loss.
     # If None, use the nearest power of 10 to 1 / median(|log_prob|) at the initial positions.
-    # 0.01 reproduces the legacy behaviour.
     map_loss_scale: PositiveFloat | None = None
     # See [Betancourt et al (2014)](https://arxiv.org/abs/1411.6669).
     # Since we run MAP first, our initial guess is very good and we want small, precise steps.
     # So use a large acceptance rate.
     target_acceptance_rate: PositiveFloat = 0.85
 
-    # u_delta_av_min: float | None = -10
-    # u_delta_av_max: float | None = 10
     u_delta_av_min: float | None = -np.inf
     u_delta_av_max: float | None = np.inf
     u_delta_av_start: float = -0.5
@@ -319,8 +301,6 @@ class PosteriorConfig(BackendConfig):
     u_delta_av_std: float = 1
     u_delta_av_prior: bool = True
 
-    # u_latents_min: float | None = -10
-    # u_latents_max: float | None = 10
     u_latents_min: float | None = -np.inf
     u_latents_max: float | None = np.inf
     u_latents_mean: float = 0
@@ -332,8 +312,6 @@ class PosteriorConfig(BackendConfig):
     delta_av_mean: float = 0
     delta_av_std: float = 1
 
-    # delta_m_min: float | None = -10
-    # delta_m_max: float | None = 10
     delta_m_min: float | None = -np.inf
     delta_m_max: float | None = np.inf
     delta_m_start: float = -0.1
@@ -342,8 +320,6 @@ class PosteriorConfig(BackendConfig):
     delta_m_std: float = 1
     delta_m_prior: bool = False
 
-    # delta_p_min: float | None = -10
-    # delta_p_max: float | None = 10
     delta_p_min: float | None = -np.inf
     delta_p_max: float | None = np.inf
     delta_p_start: float = -0.5
@@ -352,8 +328,6 @@ class PosteriorConfig(BackendConfig):
     delta_p_std: float = 1
     delta_p_prior: bool = False
 
-    # bias_min: float | None = -10
-    # bias_max: float | None = 10
     bias_min: float | None = -np.inf
     bias_max: float | None = np.inf
     bias_start: float = -0.5

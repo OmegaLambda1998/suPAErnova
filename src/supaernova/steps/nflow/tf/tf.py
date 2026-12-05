@@ -2,9 +2,10 @@
 from typing import TYPE_CHECKING, cast, override
 
 import numpy as np
+from tqdm import tqdm
 from tqdm.keras import TqdmCallback
 
-from supaernova._tf import JIT_COMPILE, clear_session, ks, tf, tfb, tfd, tfp
+from supaernova._tf import JIT_COMPILE, EarlyStopping, clear_session, ks, tf, tfb, tfd, tfp
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -30,64 +31,55 @@ def build_flow_bijectors(
     activation: "Callable[[tf.Tensor], tf.Tensor] | None",
     *,
     batch_normalisation: bool = False,
-    standardise: bool = False,
-    sinh_arcsinh: bool = False,
+    physical_latents: bool = True,
     sas_scale: float = 1.0,
-    mean: "tf.Tensor | None" = None,
-    std: "tf.Tensor | None" = None,
+    mean: "tf.Tensor",
+    std: "tf.Tensor",
 ) -> "tuple[tfb.Chain, tfb.Chain]":
     """Build the flow's bijector chain (u -> z) and the matching permutation chain.
 
     The list order is z-side first: `Chain.inverse` (z -> u) applies `bijectors[0]` first.
-    With `standardise`, `Shift(mean) o Scale(std)` goes at the z end. With `sinh_arcsinh`,
-    a learnable SinhArcsinh on the first latent (ΔAᵥ) sits between that and the MAF layers.
-    The defaults add nothing, so the baseline chain (and its checkpoints) is unchanged.
+    `Shift(mean) o Scale(std)` (fixed training-set latent statistics) goes at the z end. With
+    `physical_latents`, a learnable SinhArcsinh on the first latent (ΔAᵥ) sits between that and
+    the MAF layers.
     """
-    if sinh_arcsinh and not standardise:
-        msg = "`sinh_arcsinh` needs `standardise`: ΔAᵥ is too small for arcsinh to do anything unscaled."
-        raise ValueError(msg)
-
     permute = tf.constant(tf.roll(tf.range(n_flow_latents), shift=1, axis=0))
     bijectors = []
     permuters = []
 
-    if standardise:
-        if mean is None or std is None:
-            msg = "`standardise` needs the `mean` and `std` of the training latents."
-            raise ValueError(msg)
-        bijectors.append(
-            tfb.Shift(
-                tf.Variable(mean, trainable=False, name="NFlowMean"),
-                name="NFlowShift",
-            )
+    bijectors.append(
+        tfb.Shift(
+            tf.Variable(mean, trainable=False, name="NFlowMean"),
+            name="NFlowShift",
+        )
+    )
+    bijectors.append(
+        tfb.Scale(
+            tf.Variable(std, trainable=False, name="NFlowStd"),
+            name="NFlowScale",
+        )
+    )
+    if physical_latents:
+        # u -> z direction is Gaussian -> skewed/heavy-tailed, so skewness > 0 means a right tail.
+        # Parameters are k x their trainable variable, so Adam moves them k x faster
+        sas = tfb.SinhArcsinh(
+            skewness=tfp.util.TransformedVariable(
+                0.0, tfb.Scale(sas_scale), name="NFlowSASSkew"
+            ),
+            tailweight=tfp.util.TransformedVariable(
+                1.0,
+                tfb.Chain([tfb.Softplus(), tfb.Scale(sas_scale)]),
+                name="NFlowSASTail",
+            ),
+            name="NFlowSinhArcsinh",
         )
         bijectors.append(
-            tfb.Scale(
-                tf.Variable(std, trainable=False, name="NFlowStd"),
-                name="NFlowScale",
+            tfb.Blockwise(
+                [sas, tfb.Identity()],
+                block_sizes=[1, n_flow_latents - 1],
+                name="NFlowSASDeltaAv",
             )
         )
-        if sinh_arcsinh:
-            # u -> z direction is Gaussian -> skewed/heavy-tailed, so skewness > 0 means a right tail.
-            # Parameters are k x their trainable variable, so Adam moves them k x faster
-            sas = tfb.SinhArcsinh(
-                skewness=tfp.util.TransformedVariable(
-                    0.0, tfb.Scale(sas_scale), name="NFlowSASSkew"
-                ),
-                tailweight=tfp.util.TransformedVariable(
-                    1.0,
-                    tfb.Chain([tfb.Softplus(), tfb.Scale(sas_scale)]),
-                    name="NFlowSASTail",
-                ),
-                name="NFlowSinhArcsinh",
-            )
-            bijectors.append(
-                tfb.Blockwise(
-                    [sas, tfb.Identity()],
-                    block_sizes=[1, n_flow_latents - 1],
-                    name="NFlowSASDeltaAv",
-                )
-            )
 
     for n in range(n_layers):
         if n > 0:
@@ -123,13 +115,10 @@ def build_flow_bijectors(
             name=f"NFlowARNetwork_{n}",
         )
 
-        if standardise:
-            # Standardised latents are O(1), not the raw ~0.1, so default-initialised (glorot) MAF layers
-            # compound into a huge, unstable flow (NLL ~ 1e1-1e11, NaN within steps). Start each layer
-            # near identity by shrinking its shift/log-scale output layer.
-            autoregressive_network(tf.zeros((1, n_flow_latents)))  # builds the weights
-            output_layer = autoregressive_network._network.layers[-1]  # noqa: SLF001
-            output_layer.kernel.assign(output_layer.kernel * 0.01)
+        # Start each layer near identity by shrinking its shift/log-scale output layer
+        autoregressive_network(tf.zeros((1, n_flow_latents)))  # builds the weights
+        output_layer = autoregressive_network._network.layers[-1]  # noqa: SLF001
+        output_layer.kernel.assign(output_layer.kernel * 0.01)
 
         # Finally, pass to a Masked Autoregressive Flow
         bijectors.append(
@@ -294,7 +283,6 @@ class TFNFlowModel(ks.Model):
         self.n_hidden_units: int = self.options.n_hidden_units
         self.n_layers: int = self.options.n_layers
         self.batch_normalisation: bool = self.options.batch_normalisation
-        self.stablised: bool = self.options.stablised
         # Only include physical latents (ΔAᵥ) if the PAE includes physical latents
         self.physical_latents: bool = (
             self.options.physical_latents and self.pae.physical_latents
@@ -319,12 +307,10 @@ class TFNFlowModel(ks.Model):
 
     @override
     def build(self, input_shape: tf.TensorShape) -> None:
-        mean = std = None
-        if self.options.standardise:
-            # Fixed (non-trainable) training-set statistics; restored from the checkpoint on load
-            latents = tf.boolean_mask(self.train_latents, self.train_mask[:, 0])
-            mean = tf.reduce_mean(latents, axis=0)
-            std = tf.math.reduce_std(latents, axis=0)
+        # Fixed (non-trainable) training-set statistics; restored from the checkpoint on load
+        latents = tf.boolean_mask(self.train_latents, self.train_mask[:, 0])
+        mean = tf.reduce_mean(latents, axis=0)
+        std = tf.math.reduce_std(latents, axis=0)
 
         bijectors, permute = build_flow_bijectors(
             self.n_flow_latents,
@@ -332,8 +318,7 @@ class TFNFlowModel(ks.Model):
             self.n_hidden_units,
             self.activation,
             batch_normalisation=self.batch_normalisation,
-            standardise=self.options.standardise,
-            sinh_arcsinh=self.options.sinh_arcsinh and self.physical_latents,
+            physical_latents=self.physical_latents,
             sas_scale=self.options.sinh_arcsinh_lr_scale,
             mean=mean,
             std=std,
@@ -359,7 +344,10 @@ class TFNFlowModel(ks.Model):
     ) -> tf.Tensor:
         training = False if training is None else training
 
-        self.set_seed(int(100 * (1 - self.optimizer.learning_rate / self.lr)))
+        # `tf.cast` (not `int`) so this also traces inside a hand-written `tf.function` loop (`_train_chunked`)
+        self.set_seed(
+            tf.cast(100 * (1 - self.optimizer.learning_rate / self.lr), tf.int32)
+        )
 
         # === Unpack Inputs ===
         mask = inputs[-1]
@@ -438,12 +426,81 @@ class TFNFlowModel(ks.Model):
             )
         return u_latents, isinstance(bijectors[:step][-1], tfb.Permute)
 
+    def _train_chunked(self, savepath: "Path | None") -> ks.callbacks.History:
+        """Full-batch training with `chunk_epochs` epochs per compiled call (see `NFlowConfig.chunk_epochs`)."""
+        chunk = self.options.chunk_epochs
+        patience = self.patience
+        if isinstance(patience, float):
+            patience = int(self.epochs * patience)
+
+        train_data = (self.train_latents, self.train_cov_latents, self.train_mask[:, 0])
+        val_data = (self.val_latents, self.val_cov_latents, self.val_mask[:, 0])
+        train_true = self.train_mask[:, 0]
+        val_true = self.val_mask[:, 0]
+        variables = self.trainable_variables
+        self.optimizer.build(variables)
+
+        @tf.function(jit_compile=JIT_COMPILE)
+        def run(n: tf.Tensor) -> tf.Tensor:
+            loss = tf.constant(0.0)
+            for _ in tf.range(n):
+                with tf.GradientTape() as tape:
+                    loss = self._loss(train_true, self(train_data, training=True))
+                grads = tape.gradient(loss, variables)
+                self.optimizer.apply_gradients(zip(grads, variables))
+            return loss
+
+        writers = {}
+        if self.profile and savepath is not None:
+            log_dir = savepath.parent / self.log_path / savepath.stem
+            writers = {
+                k: tf.summary.create_file_writer(str(log_dir / k))
+                for k in ("train", "validation")
+            }
+
+        history = ks.callbacks.History()
+        history.history = {"loss": [], "val_loss": []}
+        best, best_epoch, epoch = np.inf, 0, 0
+        with tqdm(total=self.epochs, disable=not self.verbose) as bar:
+            while epoch < self.epochs:
+                n = min(chunk, self.epochs - epoch)
+                loss = float(run(tf.constant(n)))
+                epoch += n
+                val_loss = float(self._loss(val_true, self(val_data, training=False)))
+                history.history["loss"].append(loss)
+                history.history["val_loss"].append(val_loss)
+                for key, value in (("train", loss), ("validation", val_loss)):
+                    if key in writers:
+                        with writers[key].as_default():
+                            tf.summary.scalar("epoch_loss", value, step=epoch - 1)
+                bar.update(n)
+                bar.set_postfix(loss=f"{loss:.4f}", val_loss=f"{val_loss:.4f}")
+                if not np.isfinite(loss):
+                    self.log.warning(f"{self.name}: NaN loss at epoch {epoch}")
+                    break
+                # Mirror `EarlyStopping(start_from_epoch=patience)`, to the nearest chunk
+                if epoch > patience:
+                    if val_loss < best:
+                        best, best_epoch = val_loss, epoch
+                    elif epoch - best_epoch >= patience:
+                        break
+        for w in writers.values():
+            w.close()
+        history.epochs_run = epoch  # type: ignore[attr-defined]
+        return history
+
     def train_model(
         self,
         *,
         savepath: "Path | None" = None,
     ) -> ks.callbacks.History:
         self.build_model()
+
+        if self.options.chunk_epochs > 0:
+            if self.options.n_batches != 1:
+                self.log.warning("chunk_epochs needs n_batches = 1, using Keras fit")
+            else:
+                return self._train_chunked(savepath)
 
         n_batches_per_epoch = self.data_mask.shape[0] / self.batch_size
 
@@ -468,9 +525,10 @@ class TFNFlowModel(ks.Model):
         if isinstance(patience, float):
             patience = int(self.epochs * patience)
         callbacks.append(
-            ks.callbacks.EarlyStopping(
+            EarlyStopping(
                 monitor="val_loss",
                 patience=patience,
+                validation_freq=self.options.validation_freq,
                 mode="min",
                 start_from_epoch=patience,
             )
@@ -523,7 +581,7 @@ class TFNFlowModel(ks.Model):
             callbacks=callbacks,
             verbose=0,
             validation_data=(val_data, self.val_mask[:, 0]),
-            validation_freq=1,
+            validation_freq=self.options.validation_freq,
             shuffle=True,
         )
 
@@ -561,6 +619,9 @@ class TFNFlowModel(ks.Model):
 
     def build_model(self) -> None:
         if not self.built:
+            # Initial weights come from the global stream, so seed it per model: otherwise a model's
+            # initialisation depends on how many models were built earlier in the process
+            ks.utils.set_random_seed(self.seed)
             self.build(self.train_latents.shape)
 
             schedule = ks.optimizers.schedules.ExponentialDecay(

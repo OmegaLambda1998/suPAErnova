@@ -540,6 +540,35 @@ class DispersionPlotter(Plotter):
         peak_mask = np.abs(pae_peak_phase) < 5
         # snpae_mask &= peak_mask
 
+        # === ΔM Support Mask ===
+        # Mask SNe whose max-central posterior ΔM exceeds the largest |ΔM| the PAE encoder
+        # produced on its training SNe (`model.delta_m_support`): these are SNe the
+        # posterior has routed brightness into the (unconstrained) grey ΔM, rather than
+        # into ΔAv/z, leaving the range the decoder was trained on.
+        max_central_delta_m = hmcs[0].hmc.delta_m[
+            np.argmin(
+                np.abs(
+                    hmcs[0].hmc.log_prob
+                    - np.max(hmcs[0].hmc.log_prob, axis=0)[None, ...]
+                ),
+                axis=0,
+            ),
+            np.arange(hmcs[0].hmc.delta_m.shape[-1]),
+        ][pae_order]
+        delta_m_support_mask = np.ones_like(snpae_mask, dtype=bool)
+        if model.delta_m_support is not None:
+            with np.errstate(invalid="ignore"):
+                delta_m_support_mask = ~(
+                    np.abs(max_central_delta_m) > model.delta_m_support
+                )
+            flagged = ~delta_m_support_mask & np.isfinite(max_central_delta_m)
+            print(
+                f"ΔM support: |ΔM| > {model.delta_m_support:.3f} (train encoder max) "
+                f"masks {np.count_nonzero(flagged)} SNe"
+            )
+            print("ΔM support names", pae_names[flagged])
+        snpae_mask = snpae_mask & delta_m_support_mask
+
         # === RHat Mask ===
         unmasked_r_hat = hmcs[0].hmc.r_hat[pae_order, ...]
         r_hat_mask = (

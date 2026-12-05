@@ -3,7 +3,7 @@ import importlib
 import itertools
 from collections.abc import Callable
 from pathlib import Path
-from typing import Annotated, Any, ClassVar, Literal
+from typing import Annotated, Any, ClassVar
 
 import numpy as np
 from numpy import typing as npt
@@ -44,7 +44,6 @@ class PAEStage(BaseConfig):
     epochs: PositiveInt
     patience: PositiveFloat | PositiveInt
     start_from_epoch: NonNegativeFloat | NonNegativeInt | None = None
-    restore_best_weights: bool = False
     debug: bool
     profile: bool
     learning_rate: PositiveFloat
@@ -193,19 +192,12 @@ class PAEConfig(BackendConfig):
     debug: bool = False
     profile: bool = True
     kfold: int = 0
-    architecture: Literal["dense", "convolutional"] = "dense"
     encode_dims: tuple[PositiveInt, ...] = (256, 128)
     decode_dims: tuple[PositiveInt, ...] = ()
     n_z_latents: PositiveInt = 3
     batch_normalisation: bool = False
     dropout: Annotated[float, Field(ge=0, le=1)] = 0
     save_best: bool = False
-    # Train Δp before ΔM (stages ... zs -> Δp -> ΔM instead of ... zs -> ΔM -> Δp). Latents are
-    # still stored in the order ΔAᵥ, zs, ΔM, Δp; only the order in which they are switched on
-    # changes (see `latent_order`). Each stage keeps its schedule: the stage that now comes
-    # fifth uses the `delta_p_*` settings and the sixth the `delta_m_*` ones, so a swapped run
-    # must also swap the schedules in its config.
-    delta_p_first: bool = True
 
     min_redshift: float | None = 0.02
     max_redshift: float | None = 1.0
@@ -234,27 +226,18 @@ class PAEConfig(BackendConfig):
 
     phase_offset_scale: float = -0.02
     amplitude_offset_scale: NonNegativeFloat = 1.0
-    mask_fraction: Annotated[float, Field(ge=0, le=1)] = 0.1
+    # Number of spectra masked per SN is `mask_fraction * n_real`, drawn over all `n_spectra` slots
+    # (padding included), so only ~ count * n_real / n_slots real spectra are masked.
+    mask_fraction: Annotated[float, Field(ge=0, le=1)] = 1.0
     loss_residual_penalty: NonNegativeFloat = 0
     loss_delta_av_penalty: NonNegativeFloat = 0
     loss_delta_m_penalty: NonNegativeFloat = 0
     loss_delta_p_penalty: NonNegativeFloat = 0
     loss_covariance_penalty: NonNegativeFloat = 50000
-    loss_decorrelate_all: bool = True
-    # Only read if `loss_decorrelate_all` is false (then z-z pairs are exempt by default)
-    loss_decorrelate_dust: bool = True  # Penalise ΔAᵥ-z pairs
-    loss_decorrelate_z: bool = False  # Penalise z-z pairs
-    # Only penalise the part of each squared correlation above the finite-sample
-    # floor 1 / (N - 1), instead of pushing every r to exactly zero
-    loss_covariance_deadzone: bool = False
-    # If the *last* stage stops early, keep its best (lowest val_loss) weights instead of the
-    # final epoch's. Earlier stages always keep their final epoch, which the next stage then
-    # starts from. With `validation_frac = 0` val_loss is the test set, so choosing the best
-    # epoch selects on test data: that is why this is limited to the last stage. Off by default:
-    # the best epoch of the (noisy) Δp stage was a lucky early epoch that changed from rerun to
-    # rerun (139 vs 1032) and gave a worse train loss than the end of the ΔM stage.
-    last_stage_restore_best: bool = False
     loss_clip_delta: PositiveFloat = 25
+    # Validate every `validation_freq` epochs (Keras `fit`). Early stopping only sees validated epochs, so
+    # it can only stop on one (`patience` stays in epochs, rounded up to a whole number of validations).
+    validation_freq: PositiveInt = 10
 
     # Per stage, `<stage>_patience` and `<stage>_start_from_epoch` follow the same convention:
     # a float is a fraction of the stage's epochs, an int is an absolute number of epochs.
@@ -277,21 +260,21 @@ class PAEConfig(BackendConfig):
     zs_lr_decay_rate: PositiveFloat = 0.1
     zs_lr_weight_decay_rate: PositiveFloat = 0.0001
 
-    # ΔM is trained second (after Δp, see `delta_p_first`): long, stops after 5% idle epochs
-    delta_m_epochs: PositiveInt = 100000
-    delta_m_patience: PositiveFloat | PositiveInt = 0.05
-    delta_m_start_from_epoch: NonNegativeFloat | NonNegativeInt | None = 0
-    delta_m_lr: PositiveFloat = 0.001
-    delta_m_lr_decay_steps: PositiveInt | PositiveFloat = 0.1
+    # ΔM is trained before Δp: 5000 epochs, lr decaying over the run, runs for half the epochs
+    delta_m_epochs: PositiveInt = 5000
+    delta_m_patience: PositiveFloat | PositiveInt = 0.5
+    delta_m_start_from_epoch: NonNegativeFloat | NonNegativeInt | None = 0.5
+    delta_m_lr: PositiveFloat = 0.005
+    delta_m_lr_decay_steps: PositiveInt | PositiveFloat = 1.0
     delta_m_lr_decay_rate: PositiveFloat = 0.1
     delta_m_lr_weight_decay_rate: PositiveFloat = 0.0001
 
-    # Δp is trained first (see `delta_p_first`): 5000 epochs, lr decaying over the run, runs for half the epochs
-    delta_p_epochs: PositiveInt = 5000
-    delta_p_patience: PositiveFloat | PositiveInt = 0.5
-    delta_p_start_from_epoch: NonNegativeFloat | NonNegativeInt | None = 0.5
-    delta_p_lr: PositiveFloat = 0.005
-    delta_p_lr_decay_steps: PositiveInt | PositiveFloat = 1.0
+    # Δp is trained last: long, stops after 5% idle epochs
+    delta_p_epochs: PositiveInt = 100000
+    delta_p_patience: PositiveFloat | PositiveInt = 0.05
+    delta_p_start_from_epoch: NonNegativeFloat | NonNegativeInt | None = 0.05
+    delta_p_lr: PositiveFloat = 0.001
+    delta_p_lr_decay_steps: PositiveInt | PositiveFloat = 0.1
     delta_p_lr_decay_rate: PositiveFloat = 0.1
     delta_p_lr_weight_decay_rate: PositiveFloat = 0.0001
 
@@ -348,15 +331,6 @@ class PAEConfig(BackendConfig):
             self._raise(err)
         return self
 
-    @model_validator(mode="after")
-    def _validate_delta_p_first(self):
-        if self.delta_p_first and not (
-            self.physical_latents and self.seperate_latent_training
-        ):
-            err = "`delta_p_first` needs `physical_latents` and `seperate_latent_training`"
-            self._raise(err)
-        return self
-
     # === Field Validators ===
     # --- Before ---
     @field_validator("encode_dims", mode="before")
@@ -374,19 +348,6 @@ class PAEConfig(BackendConfig):
 
     # --- After ---
     # === Instance Methods ===
-    @property
-    def latent_order(self) -> tuple[int, ...]:
-        """Storage index of the latent switched on at each training stage.
-
-        Latents are stored as ΔAᵥ, z1..zn, ΔM, Δp. Training stage k activates
-        ``latent_order[:k]``. Identity unless `delta_p_first`, which swaps ΔM and Δp.
-        """
-        n = self.n_z_latents + (3 if self.physical_latents else 0)
-        order = list(range(n))
-        if self.delta_p_first and self.physical_latents:
-            order[-2], order[-1] = order[-1], order[-2]
-        return tuple(order)
-
     # === Static Methods ===
 
 

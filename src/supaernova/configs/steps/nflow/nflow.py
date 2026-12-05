@@ -96,11 +96,19 @@ class NFlowConfig(BackendConfig):
     kfold: int = 0
     save_best: bool = False
     repeats: PositiveInt = 1
+    # Epochs per compiled call (0 = Keras `fit`, one Python round trip per epoch). With n_batches = 1 each epoch is a
+    # single full-batch step, so a chunk runs `chunk_epochs` of them in one `tf.function` loop, and validation, logging
+    # and early stopping then happen only at chunk ends (patience is checked to the nearest chunk). Same maths as `fit`;
+    # the TensorBoard curves have one point per chunk and BackupAndRestore is not used.
+    chunk_epochs: NonNegativeInt = 500
+    # Validate every `validation_freq` epochs (Keras `fit` only); `patience` counts epochs. Chunked training
+    # validates once per chunk instead.
+    validation_freq: PositiveInt = 10
 
-    epochs: PositiveInt = 100000
-    patience: PositiveFloat | PositiveInt = 0.005  # Run for 1%
+    epochs: PositiveInt = 60000
+    patience: PositiveFloat | PositiveInt = 1.0  # Never early-stop
     lr: PositiveFloat = 0.00001
-    lr_decay_steps: PositiveInt | PositiveFloat = 1.0
+    lr_decay_steps: PositiveInt | PositiveFloat = 100000
     lr_decay_rate: PositiveFloat = 0.1
 
     latent_offset_scale: PositiveFloat = 1.0
@@ -110,16 +118,9 @@ class NFlowConfig(BackendConfig):
     ema_momentum: PositiveFloat = 0.999
 
     batch_normalisation: bool = False
-    stablised: bool = False
-    # Standardise the latents (fixed mean/std from the training SNe) before the flow
-    standardise: bool = False
-    # Learnable sinh-arcsinh (skew + tail weight) on ΔAᵥ, before the MAF layers. Needs `standardise`
-    # and `physical_latents`. Only ΔAᵥ is touched: the PAE can't reshape its (dust-like, skewed) distribution.
-    sinh_arcsinh: bool = False
-    # The sinh-arcsinh parameters (skewness, tail weight) are scaled by this, which under Adam is the
-    # same as a `sinh_arcsinh_lr_scale` x larger learning rate for just those two parameters. At the
-    # flow's lr (1e-5) they can otherwise only move ~1 in 100k steps, leaving the skew unconverged.
-    sinh_arcsinh_lr_scale: PositiveFloat = 1.0
+    # Scale on the learnable sinh-arcsinh (skew, tail weight) parameters of ΔAᵥ; under Adam this is the same as a
+    # `sinh_arcsinh_lr_scale` x larger learning rate for just those two parameters.
+    sinh_arcsinh_lr_scale: PositiveFloat = 30.0
 
     min_redshift: float | None = None
     max_redshift: float | None = None

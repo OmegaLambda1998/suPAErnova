@@ -86,8 +86,8 @@ class TFPosteriorModel(ks.Model):
         self.force: bool = config.config.force
         self.seed: int = seed
         self.subset: Literal["train", "test"] = subset
-        self.step_size = config.step_sizes[self.subset]
         self.u_latent_bounds = config.u_latent_bounds[self.subset]
+        self.delta_m_support: float | None = config.delta_m_support
         self.generalised_u_latents: float = config.generalised_u_latents
 
         self.min_phase = config.min_phase
@@ -149,7 +149,6 @@ class TFPosteriorModel(ks.Model):
         self.data_amplitude[~self.data_mask] = -HUGE
         self.data_sigma[~self.data_mask] = -HUGE
 
-        self.legacy_path = config.legacy_path
         self.data_dir = config.data_dir
 
         # Equivalent to `self.pae = ...` but avoids tf / ks from tracking self.pae
@@ -175,7 +174,6 @@ class TFPosteriorModel(ks.Model):
         self.log_likelihood_scale = self.options.log_likelihood_scale
         self.log_likelihood_spec_sum = self.options.log_likelihood_spec_sum
         self.log_likelihood_sum = self.options.log_likelihood_sum
-        self.step_size_scale = self.options.step_size_scale
         self.covariance_window: float = self.options.covariance_window
         self.init_dispersion: float = self.options.init_dispersion
         self.laplace_chunk: int = self.options.laplace_chunk
@@ -241,9 +239,8 @@ class TFPosteriorModel(ks.Model):
         if isinstance(self.n_burnin_steps, float):
             self.n_burnin_steps = int(self.n_run_steps * self.n_burnin_steps)
 
-        # `n_adaption_steps` is now its own phase, run before burn-in, so a
-        # float is interpreted the same way as `n_burnin_steps` -- a fraction
-        # of `n_run_steps` -- rather than a fraction *of* burn-in.
+        # Adaption is its own phase, run before burn-in; a float is a fraction
+        # of `n_run_steps`, like `n_burnin_steps`.
         self.n_adaption_steps: int = self.options.n_adaption_steps
         if isinstance(self.n_adaption_steps, float):
             self.n_adaption_steps = int(self.n_run_steps * self.n_adaption_steps)
@@ -1952,11 +1949,8 @@ class TFPosteriorModel(ks.Model):
     def _adaption_window_steps(self) -> tuple[int, int]:
         """Steps of the first (Laplace) and second (sample-covariance) adaption window.
 
-        ``step_size_scale = "covariance"`` splits adaption in two; otherwise the
-        whole phase is the first window and the second is empty.
+        The first window is `covariance_window` of `n_adaption_steps`.
         """
-        if self.step_size_scale != "covariance":
-            return self.n_adaption_steps, 0
         first = min(
             max(1, round(self.covariance_window * self.n_adaption_steps)),
             max(1, self.n_adaption_steps - 1),
@@ -1996,9 +1990,7 @@ class TFPosteriorModel(ks.Model):
         run_states = list(run_states) if run_states is not None else []
         # The run phase records its states; the first adaption window keeps its
         # too, to estimate the sample covariance that re-whitens the second.
-        keep_states = phase == "run" or (
-            phase == "adaption" and self.step_size_scale == "covariance"
-        )
+        keep_states = phase in ("run", "adaption")
         shard_prefix = "states" if phase == "run" else "adapt"
 
         # The Python chunk loop only earns its keep when it has something to do
@@ -2119,7 +2111,7 @@ class TFPosteriorModel(ks.Model):
             "n_burnin_steps": int(self.n_burnin_steps),
             "n_run_steps": int(self.n_run_steps),
             "n_walkers": int(self.n_walkers),
-            "whitening": self._whitening_kind(),
+            "whitening": "covariance",
         }
 
         tmp_npz = run_dir / "run_state.npz.tmp"
@@ -2156,7 +2148,7 @@ class TFPosteriorModel(ks.Model):
             or meta.get("n_burnin_steps") != int(self.n_burnin_steps)
             or meta.get("n_run_steps") != int(self.n_run_steps)
             or meta.get("n_walkers") != int(self.n_walkers)
-            or meta.get("whitening", "none") != self._whitening_kind()
+            or meta.get("whitening", "none") != "covariance"
         ):
             self.log.warning(
                 f"Ignoring HMC run-state checkpoint at {run_dir}: it was "
@@ -2289,15 +2281,11 @@ class TFPosteriorModel(ks.Model):
         )
         np.savez(
             path / "whitening.npz",
-            mode=self._whitening_kind(),
+            mode="covariance",
             sn_index=sn_index,
             map_converged=converged[sn_index],
             **info,
         )
-
-    def _whitening_kind(self) -> str:
-        """What the HMC state's coordinates are: ``"none"``, ``"laplace"`` or ``"covariance"``."""
-        return self.step_size_scale if self._whitened else "none"
 
     def _hmc_resume_plan(
         self,
@@ -2320,7 +2308,7 @@ class TFPosteriorModel(ks.Model):
             kernel_adaption: the (first-window) adaption kernel (for the resume
                 template).
             kernel_adaption_cov: the second-window adaption kernel, or None
-                unless ``step_size_scale = "covariance"``.
+                if the second window is empty.
             kernel_burnin: the burn-in kernel (for the resume template).
             kernel_run: the run kernel (for the resume template).
 
@@ -2545,11 +2533,9 @@ class TFPosteriorModel(ks.Model):
     def _hmc_initial_position(self) -> tuple[tf.Tensor, tf.Tensor]:
         """Build the per-(walker, SN) start position and step size for HMC.
 
-        Both come from the MAP result: the start position is the MAP best
-        (unconstrained, replicated per walker, jittered by the step size when
-        ``n_walkers > 1``); the step size is either the MAP shift
-        (``step_size_scale == "shift"``) or a min/max blend of a configured
-        scale and the per-parameter posterior spread.
+        The start position is the MAP best (unconstrained, replicated per walker); the
+        step size is the whitened step size in every coordinate. The walker jitter is
+        applied in whitened units once the whitening exists (see `_init_whitening`).
 
         Returns:
             ``(initial_position, step_size)``, both shaped
@@ -2557,46 +2543,10 @@ class TFPosteriorModel(ks.Model):
         """
         initial_position = self.map.position.best
 
-        if self._whitened:
-            # The whitening carries the per-parameter scales, so every
-            # coordinate starts from the same step.
-            step_size = self.whitened_step_size * tf.ones_like(initial_position)[0, ...]
-            self.log.debug(f"Whitened step size: {self.whitened_step_size}")
-        elif self.step_size_scale == "shift":
-            original_position = self.map.position.original
-            step_size = tf.where(
-                self.map.converged[..., None],
-                tf.abs(original_position - initial_position),
-                tf.zeros_like(initial_position),
-            )[0, ...]
-            self.log.debug(f"Step Size: {tf.reduce_mean(step_size, axis=0)}")
-        else:
-            step_size_init = self.step_size
-            step_size_std = tf.math.reduce_std(
-                tf.boolean_mask(initial_position, self.map.converged), axis=0
-            )
-            step_size_std = tf.where(
-                tf.math.is_finite(step_size_std), step_size_std, step_size_init
-            )
-            step_size_init = tf.where(
-                tf.math.is_finite(step_size_init), step_size_init, step_size_std
-            )
-
-            if self.step_size_scale == "min":
-                step_size_inner = tf.minimum(step_size_init, step_size_std)
-            elif self.step_size_scale == "max":
-                step_size_inner = tf.maximum(step_size_init, step_size_std)
-            step_size_inner = self.map.unconstrain(step_size_inner)
-
-            self.log.debug(f"Step Size: {step_size_inner}")
-
-            # step_size_inner has shape (n_params); we want (n_sn, n_params)
-            # so each SN has its own step size across its walkers.
-            step_size = tf.repeat(
-                tf.expand_dims(step_size_inner, axis=0),
-                repeats=initial_position.shape[-2],
-                axis=0,
-            )
+        # The whitening carries the per-parameter scales, so every
+        # coordinate starts from the same step.
+        step_size = self.whitened_step_size * tf.ones_like(initial_position)[0, ...]
+        self.log.debug(f"Whitened step size: {self.whitened_step_size}")
 
         initial_position = self.map.unconstrain(initial_position)
         initial_position = tf.repeat(initial_position, repeats=self.n_walkers, axis=0)
@@ -2611,17 +2561,6 @@ class TFPosteriorModel(ks.Model):
             tf.expand_dims(step_size, axis=0), repeats=self.n_walkers, axis=0
         )
 
-        # Start each walker from an independently-jittered point around the MAP
-        # estimate (in step sizes) rather than every walker replicating the exact
-        # same starting position -- identical starts make extra walkers
-        # pseudo-replicates of one trajectory, so R-hat could not see a walker
-        # stuck away from the others. Whitened runs jitter in whitened units
-        # once the whitening exists (see `_init_whitening`).
-        if self.init_dispersion > 0 and not self._whitened:
-            initial_position = initial_position + (
-                self.init_dispersion * self._init_noise(initial_position) * step_size
-            )
-
         return initial_position, step_size
 
     def _init_noise(self, like: tf.Tensor) -> tf.Tensor:
@@ -2632,11 +2571,6 @@ class TFPosteriorModel(ks.Model):
         return tf.random.stateless_normal(
             tf.shape(like), seed=[self.seed, 1], dtype=like.dtype
         )
-
-    @property
-    def _whitened(self) -> bool:
-        """Whether HMC samples whitened coordinates."""
-        return self.step_size_scale in ("laplace", "covariance")
 
     def _laplace_precision(self, position: tf.Tensor) -> tf.Tensor:
         """Per-SN negative Hessian of the HMC target, in sampler coordinates.
@@ -3047,8 +2981,19 @@ class TFPosteriorModel(ks.Model):
         initial_position, step_size = self._hmc_initial_position()
 
         n_total_steps = self.n_adaption_steps + self.n_burnin_steps + self.n_run_steps
+        first_steps, second_steps = self._adaption_window_steps()
+        adaption_samples = (
+            self.max_tree_depth_adaption * first_steps
+            + self.max_tree_depth_adaption_cov * second_steps
+        )
+        adaption_depth = (
+            f"max leapfrog depth {self.max_tree_depth_adaption}"
+            if second_steps == 0
+            or self.max_tree_depth_adaption == self.max_tree_depth_adaption_cov
+            else f"max leapfrog depth {self.max_tree_depth_adaption} for the first {first_steps} steps, {self.max_tree_depth_adaption_cov} for the last {second_steps}"
+        )
         self.log.debug(
-            f"With {self.n_adaption_steps} [{self.max_tree_depth_adaption * self.n_adaption_steps}] step-size adaption steps [samples] (max leapfrog depth {self.max_tree_depth_adaption}), {self.n_burnin_steps} [{self.max_tree_depth_burnin * self.n_burnin_steps}] burn-in steps [samples] (max leapfrog depth {self.max_tree_depth_burnin}) and {self.n_run_steps} [{self.max_tree_depth_run * self.n_run_steps}] run steps [samples] (max leapfrog depth {self.max_tree_depth_run}), a maximum of {n_total_steps} [{self.max_samples}] steps [samples] will be drawn per-walker. Across all {self.n_walkers} walkers a maximum of {self.n_walkers * n_total_steps} [{self.n_walkers * self.max_samples}] steps [samples] will be drawn."
+            f"With {self.n_adaption_steps} [{adaption_samples}] step-size adaption steps [samples] ({adaption_depth}), {self.n_burnin_steps} [{self.max_tree_depth_burnin * self.n_burnin_steps}] burn-in steps [samples] (max leapfrog depth {self.max_tree_depth_burnin}) and {self.n_run_steps} [{self.max_tree_depth_run * self.n_run_steps}] run steps [samples] (max leapfrog depth {self.max_tree_depth_run}), a maximum of {n_total_steps} [{self.max_samples}] steps [samples] will be drawn per-walker. Across all {self.n_walkers} walkers a maximum of {self.n_walkers * n_total_steps} [{self.n_walkers * self.max_samples}] steps [samples] will be drawn."
         )
 
         self.summary_writer = None
@@ -3106,11 +3051,10 @@ class TFPosteriorModel(ks.Model):
                 else tf.gather(step_size, valid_indices, axis=-2)
             )
 
-            # Whitening (when on) lives only for the scope of sampling and the
+            # Whitening lives only for the scope of sampling and the
             # recompute below, and is always turned back off, including on error.
             try:
-                if self._whitened:
-                    position = self._init_whitening(position)
+                position = self._init_whitening(position)
 
                 states = self._sample_hmc(position, step, hmc_ckpt_path)
 

@@ -28,6 +28,26 @@ from tensorflow import keras as ks
 from tensorflow_probability import bijectors as tfb  # noqa: F401
 from tensorflow_probability import distributions as tfd  # noqa: F401
 
+
+class EarlyStopping(ks.callbacks.EarlyStopping):
+    """`EarlyStopping` for `fit(validation_freq=k)`.
+
+    Keras only advances the patience counter on epochs that have a `val_loss`, so with `validation_freq=k` a
+    `patience` of N would mean N validations (k x N epochs), and it logs a warning on every unvalidated epoch.
+    Here `patience` stays in epochs (rounded up to a whole number of validations) and those epochs are skipped silently.
+    """
+
+    def __init__(
+        self, *args, patience: int = 0, validation_freq: int = 1, **kwargs
+    ) -> None:
+        super().__init__(
+            *args, patience=-(-patience // max(validation_freq, 1)), **kwargs
+        )
+
+    def get_monitor_value(self, logs):
+        return (logs or {}).get(self.monitor)
+
+
 ks.utils.set_random_seed(1)
 tf.config.experimental.enable_op_determinism()
 tf.config.experimental.enable_tensor_float_32_execution(False)

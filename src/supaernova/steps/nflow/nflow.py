@@ -289,7 +289,7 @@ class NFlow(ModelStep[NFlowConfig]):
             val_loss = history.history["val_loss"][-1]
             self.log.info(
                 f"{self.name}: ({i}/{self.repeats}) stopped after "
-                f"{len(history.history['loss'])}/{self.model.epochs} epochs, "
+                f"{getattr(history, 'epochs_run', len(history.history['loss']))}/{self.model.epochs} epochs, "
                 f"train loss {history.history['loss'][-1]:.4f}, val loss {val_loss:.4f}"
             )
             if val_loss < best_loss:
@@ -748,6 +748,8 @@ class NFlow(ModelStep[NFlowConfig]):
     @override
     def _is_cleaned(self, *args: Any, **kwargs: Any) -> bool:
         base_path = self.paths.results / self.model_name
+        if not base_path.exists():
+            return True
         profile_path = base_path / "latest_logs"
         if profile_path.exists():
             self.log.debug(f"{self.name} is not cleaned as {profile_path} exists")
@@ -761,6 +763,8 @@ class NFlow(ModelStep[NFlowConfig]):
     @override
     def _clean(self, *args: Any, **kwargs: Any) -> None:
         base_path = self.paths.results / self.model_name
+        if not base_path.exists():
+            return
         profile_path = base_path / "latest_logs"
         if profile_path.exists():
             self.log.warning(f"Removing {profile_path}!")

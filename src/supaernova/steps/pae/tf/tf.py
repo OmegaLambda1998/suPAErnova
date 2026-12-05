@@ -8,7 +8,7 @@ from typing import (
 
 from tqdm.keras import TqdmCallback
 
-from supaernova._tf import HUGE, JIT_COMPILE, clear_session, ks, tf, tfp
+from supaernova._tf import HUGE, JIT_COMPILE, EarlyStopping, clear_session, ks, tf, tfp
 from supaernova.steps.pae.tf.photometry import photometry
 
 if TYPE_CHECKING:
@@ -59,12 +59,9 @@ class TFPAEEncoder(ks.layers.Layer):
         self.stage_num: tf.Variable = tf.Variable(
             tf.constant(-1, dtype=tf.int64), trainable=False, name="PAEEStageNum"
         )
-        # Position of each (storage-ordered) latent in the training order: stage k trains
-        # the latents with rank < k. A constant, not a Variable, so checkpoints are unchanged.
-        self.latent_rank: tf.Tensor = tf.constant(
-            [options.latent_order.index(i) for i in range(self.n_pae_latents)],
-            dtype=tf.int64,
-        )
+        # Training position of each latent: stage k trains the latents with rank < k.
+        # A constant, not a Variable, so checkpoints are unchanged.
+        self.latent_rank: tf.Tensor = tf.range(self.n_pae_latents, dtype=tf.int64)
         self.moving_means: tf.Variable = tf.Variable(
             tf.zeros(self.n_pae_latents), trainable=False, name="PAEEMovingMeans"
         )
@@ -218,10 +215,7 @@ class TFPAEEncoder(ks.layers.Layer):
         n_unmasked_sn = tf.math.count_nonzero(mask_sn[:, 0], dtype=tf.float32)
 
         # Determine which latents to keep
-        # Latents are stored as ΔAᵥ -> zs -> ΔM -> Δp, and trained in that order unless
-        # `delta_p_first` (then ... -> zs -> Δp -> ΔM); `latent_rank` is the training position
-        # Note that this differs from the order used in the legacy SuPAErnova code:
-        # Δp -> ΔM  -> ΔAᵥ -> zs
+        # Latents are stored and trained in the order ΔAᵥ -> zs -> ΔM -> Δp
         latent_mask = self.latent_rank < self.stage_num
 
         # === Run Encoder ===
@@ -658,10 +652,6 @@ class TFPAEModel(ks.Model):
         )  # Only calculate physical latent penalties if at least one penalty scaling is > 0
 
         self.loss_covariance_penalty: float = self.options.loss_covariance_penalty
-        self.loss_decorrelate_all: bool = self.options.loss_decorrelate_all
-        self.loss_decorrelate_dust: bool = self.options.loss_decorrelate_dust
-        self.loss_decorrelate_z: bool = self.options.loss_decorrelate_z
-        self.loss_covariance_deadzone: bool = self.options.loss_covariance_deadzone
 
         self.loss_clip_delta: float = self.options.loss_clip_delta
 
@@ -1070,88 +1060,28 @@ class TFPAEModel(ks.Model):
             cov_dim = tf.shape(latents_cov_norm)[0]
             cov_mask = 1.0 - tf.eye(cov_dim)
 
-            # Decorrelate all -> Punish all latents for off-diagonal terms
-            if not self.loss_decorrelate_all:
-                decorrelate_delta_av = (
-                    1.0 if self.loss_decorrelate_dust else 0.0
-                ) * tf.ones((1, cov_dim))
-                decorrelate_z_latents = tf.zeros((self.n_z_latents, cov_dim))
-                decorrelate_delta_m = tf.ones((1, cov_dim))
-                decorrelate_delta_p = tf.ones((1, cov_dim))
-
-                decorrelate_latents = []
-                if self.physical_latents:
-                    decorrelate_latents.append(decorrelate_delta_av)
-                decorrelate_latents.append(decorrelate_z_latents)
-                if self.physical_latents:
-                    decorrelate_latents.extend(
-                        (
-                            decorrelate_delta_m,
-                            decorrelate_delta_p,
-                        )
-                    )
-
-                # `decorrelate[i, j]` = d_i: whether latent i is decorrelated from everything.
-                # A pair is exempt only if *neither* latent is (i.e. z-z, and ΔAᵥ-z when
-                # `loss_decorrelate_dust` is false), matching the legacy mask
-                decorrelate = tf.concat(decorrelate_latents, axis=0)
-                cov_mask *= 1.0 - (1.0 - decorrelate) * (
-                    1.0 - tf.transpose(decorrelate)
-                )
-
-                # z-z pairs are exempt above. Penalising them stops the z latents collapsing
-                # onto a line (r = ±1), which wastes latent dimensions
-                if self.loss_decorrelate_z:
-                    is_z = tf.concat(
-                        (
-                            *((tf.zeros(1),) if self.physical_latents else ()),
-                            tf.ones(self.n_z_latents),
-                            *((tf.zeros(2),) if self.physical_latents else ()),
-                        ),
-                        axis=0,
-                    )
-                    cov_mask = tf.maximum(
-                        cov_mask,
-                        (1.0 - tf.eye(cov_dim))
-                        * tf.expand_dims(is_z, -1)
-                        * tf.expand_dims(is_z, 0),
-                    )
-
-            # Only latents trained so far carry a signal. The rest are zero, so their
-            # correlations are zero, and counting them would dilute the loss (and make its
-            # scale depend on the stage)
+            # All off-diagonal pairs are penalised. Latents not trained yet are zero and
+            # contribute no correlation, but still count in the normalisation
+            n_all_pairs = tf.maximum(tf.reduce_sum(cov_mask), 1.0)
             active_latents = tf.cast(
                 self.encoder.latent_rank < self.encoder.stage_num, tf.float32
             )
             cov_mask *= tf.expand_dims(active_latents, -1) * tf.expand_dims(
                 active_latents, 0
             )
-            n_cov_pairs = tf.maximum(tf.reduce_sum(cov_mask), 1.0)
 
             # Uncorrelated latents from a finite sample still have <r²> ≈ 1 / (N - 1)
             cov_floor = 1.0 / tf.maximum(n_unmasked_latents - 1.0, 1.0)
 
-            mean_r2 = (
-                tf.reduce_sum(tf.square(cov_mask * latents_cov_norm)) / n_cov_pairs
+            loss_cov = (
+                tf.reduce_sum(tf.square(cov_mask * latents_cov_norm)) / n_all_pairs
             )
-            if self.loss_covariance_deadzone:
-                # Only penalise the correlation above what noise alone would give, so the
-                # encoder isn't pushed to fit r = 0 exactly on the training batch
-                loss_cov = (
-                    tf.reduce_sum(
-                        cov_mask
-                        * tf.maximum(tf.square(latents_cov_norm) - cov_floor, 0.0)
-                    )
-                    / n_cov_pairs
-                )
-            else:
-                loss_cov = mean_r2
 
             loss_covariance_penalty = self.loss_covariance_penalty * loss_cov
             loss_terms[self.cov_loss_tracker.name] = loss_covariance_penalty
 
-            # Logged (not optimised) so that val/train values can be read against that floor
-            cov_excess = self.loss_covariance_penalty * (mean_r2 - cov_floor)
+            # Logged (not optimised): the loss relative to the finite-sample floor
+            cov_excess = self.loss_covariance_penalty * (loss_cov - cov_floor)
 
         total_loss = tf.add_n(loss_terms.values())
         if self.loss_covariance_penalty > 0:
@@ -1427,12 +1357,13 @@ class TFPAEModel(ks.Model):
             start_from_epoch = int(self.stage.epochs * start_from_epoch)
         callbacks.extend(
             [
-                ks.callbacks.EarlyStopping(
+                EarlyStopping(
                     monitor="val_loss",
                     patience=patience,
+                    validation_freq=self.options.validation_freq,
                     mode="min",
                     start_from_epoch=start_from_epoch,
-                    restore_best_weights=self.stage.restore_best_weights,
+                    restore_best_weights=False,
                 ),
             ]
         )
@@ -1667,7 +1598,7 @@ class TFPAEModel(ks.Model):
             callbacks=callbacks,
             verbose=0,
             validation_data=(val_data,),
-            validation_freq=1,
+            validation_freq=self.options.validation_freq,
         )
         clear_session()
 
@@ -1791,9 +1722,7 @@ class TFPAEModel(ks.Model):
         if reset_weights:
             weights = self.encoder.encode_output_layer.get_weights()[0]
             # Set the weights of the newly introduced latent parameter to effectively 0
-            new = list(
-                self.options.latent_order[self.stage.prev_stage : self.stage.stage]
-            )
+            new = list(range(self.stage.prev_stage, self.stage.stage))
             weights[:, new] = init_weights[:, new] / 100
             self.encoder.encode_output_layer.set_weights([weights])
 
@@ -1879,25 +1808,19 @@ class TFPAEModel(ks.Model):
             batch = tf.shape(unmasked_spectra)[0]
             n_total = tf.shape(unmasked_spectra)[-1]
 
-            # how many spectra to mask (int32), shape [batch]
-            # `mask_fraction` of each SN's *real* spectra, always keeping at least one
+            # Number of spectra to mask (int32), shape [batch]: `mask_fraction` of each SN's
+            # real spectra, rounded down. No spectrum is kept back, so an SN can lose all of them
             n_real = tf.reshape(n_unmasked_spectra_per_sn, [-1])
-            n_spectra_to_mask = tf.cast(
-                tf.math.floor(self.mask_fraction * tf.cast(n_real, tf.float32)),
-                tf.int32,
-            )
-            n_spectra_to_mask = tf.minimum(
-                n_spectra_to_mask, tf.maximum(tf.cast(n_real, tf.int32) - 1, 0)
-            )  # shape [batch]
+            n_expected = self.mask_fraction * tf.cast(n_real, tf.float32)
+            n_spectra_to_mask = tf.cast(tf.math.floor(n_expected), tf.int32)
 
-            # 1) Generate batched random priorities and get a batched permutation:
+            # 1) Generate batched random priorities and get a batched permutation of all
+            #    `n_total` slots, padding included. The first `n_spectra_to_mask` slots are
+            #    masked, so only ~ n_spectra_to_mask * n_real / n_total real spectra are
+            #    masked (a random, hypergeometric number), and SNe with few spectra can lose
+            #    some.
             #    priorities: [batch, n_total]
-            #    Padded/already-masked slots get priority 2 (> any uniform draw), so
-            #    they sort last and only real spectra are ever picked for masking
             priorities = self.rng.uniform([batch, n_total], dtype=tf.float32)
-            priorities = tf.where(
-                unmasked_spectra, priorities, 2.0 * tf.ones_like(priorities)
-            )
 
             # shuffled_inds: for each row, gives a permutation of original indices in shuffled order.
             shuffled_inds = tf.argsort(priorities, axis=1, direction="ASCENDING")
