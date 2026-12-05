@@ -1,0 +1,75 @@
+from __future__ import annotations
+
+import json
+import os
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent))
+
+pytest_plugins = ["supaernova.testing.plugin"]
+
+import synthetic
+
+
+def _opts(stage: str) -> dict[str, Any]:
+    """Options injected into a stage from ``SUPAERNOVA_TEST_OPTS``.
+
+    ``SUPAERNOVA_TEST_OPTS='{"pae": {"mask_fraction": 0.5}}'`` runs the suite with
+    that change, to check that a fingerprint notices it (sensitivity experiments only).
+    """
+    return json.loads(os.environ.get("SUPAERNOVA_TEST_OPTS", "{}")).get(stage, {})
+
+
+def _sigma_scale() -> float:
+    return float(os.environ.get("SUPAERNOVA_TEST_SIGMA_SCALE", "1"))
+
+
+@pytest.fixture(scope="session")
+def goldens_dir() -> Path:
+    return Path(__file__).parent / "goldens"
+
+
+@dataclass
+class Pipeline:
+    run: Any  # RunConfig after `run.run()`
+    root: Path  # raw inputs
+    out: Path  # step outputs
+
+
+def _run(root: Path, steps: dict[str, Any]) -> Pipeline:
+    from supaernova.supaernova import prepare_config
+
+    out = root / "out"
+    run = prepare_config(steps, base_path=root, out_path=out, force=True)
+    run.run()
+    return Pipeline(run=run, root=root, out=out)
+
+
+@pytest.fixture(scope="session")
+def data_only(tmp_path_factory: pytest.TempPathFactory) -> Pipeline:
+    """The data step alone (about 1 s)."""
+    root = tmp_path_factory.mktemp("synthetic_data")
+    synthetic.write_raw_inputs(root, sigma_scale=_sigma_scale())
+    return _run(root, synthetic.data_config(root, **_opts("data")))
+
+
+@pytest.fixture(scope="session")
+def pipeline(tmp_path_factory: pytest.TempPathFactory) -> Pipeline:
+    """Data -> PAE -> NFlow -> Sim -> Posterior on the synthetic raw inputs, run once."""
+    root = tmp_path_factory.mktemp("synthetic")
+    synthetic.write_raw_inputs(root, sigma_scale=_sigma_scale())
+    return _run(
+        root,
+        {
+            **synthetic.data_config(root, **_opts("data")),
+            **synthetic.pae_config(**_opts("pae")),
+            **synthetic.nflow_config(**_opts("nflow")),
+            **synthetic.sim_config(**_opts("sim")),
+            **synthetic.posterior_config(**_opts("posterior")),
+        },
+    )

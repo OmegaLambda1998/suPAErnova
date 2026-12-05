@@ -34,6 +34,7 @@ tf-rocm = ["tensorflow_rocm>=2.19,<2.20"]
 tf-cuda = ["tensorflow[and-cuda]>=2.19,<2.20"]
 
 [dependency-groups]
+tests = ["pytest>=8"]
 
 [build-system]
 requires = ["uv_build"]
@@ -66,3 +67,11 @@ name = "tf_keras"
 
 [[tool.uv.dependency-metadata]]
 name = "tf_keras_nightly"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra -m 'not slow'"
+markers = [
+    "fingerprint: deterministic fixed-value fingerprint of one pipeline stage (tier 1)",
+    "slow: end-to-end regression harness run (tier 2)",
+]
