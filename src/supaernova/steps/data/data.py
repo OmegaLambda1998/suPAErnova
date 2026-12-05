@@ -988,8 +988,8 @@ class Data(Step[DataConfig]):
         data["time"] = (data["phase"] - min_phase) / (max_phase - min_phase)
         # data["time"][~spec_mask] = -np.inf
 
-        # Scale observed uncertainty to account for fitting degrees of freedom
-        data["sigma"] = 1.4 * data["sigma"]
+        # Scale observed uncertainty to account for fitting degrees of freedom, and an error floor
+        data["sigma"] = 1.4 * data["sigma"] + 4e-10
 
         data["mask"] = data["mask"].astype(np.int32)
 
