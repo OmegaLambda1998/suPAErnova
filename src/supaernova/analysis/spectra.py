@@ -736,6 +736,27 @@ class SpectraPlotter(Plotter):
         y_prime_common_std = np.sqrt(y_prime_common_var)
         y_prime_common_sem = np.sqrt(y_prime_common_var / scale_prime_common)
 
+        # The data and base wavelength grids can differ (different binning or
+        # wavelength masks), so put the base means on the data's grid.
+        if x_prime_common.shape != x_common.shape or not np.allclose(
+            np.ma.filled(x_prime_common, np.nan), np.ma.filled(x_common, np.nan)
+        ):
+
+            def _to_common(
+                v: "np.ma.MaskedArray",
+            ) -> "np.ma.MaskedArray":
+                xp = np.ma.filled(x_prime_common, np.nan)
+                good = np.isfinite(xp) & ~np.ma.getmaskarray(v)
+                xc = np.ma.filled(x_common, np.nan)
+                if good.sum() < 2:
+                    return np.ma.masked_all(xc.shape)
+                out = np.interp(xc, xp[good], np.asarray(v)[good])
+                outside = (xc < xp[good].min()) | (xc > xp[good].max())
+                return np.ma.masked_array(out, mask=outside | ~np.isfinite(xc))
+
+            y_prime_common_mean = _to_common(y_prime_common_mean)
+            yerr_prime_common_mean = _to_common(yerr_prime_common_mean)
+
         # Residual with masks respected
         y_residual_mean = y_common_mean - y_prime_common_mean
         yerr_residual_mean = np.sqrt(
