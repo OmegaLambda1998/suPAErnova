@@ -29,7 +29,7 @@ from .hmc import PosteriorHMCValue
 from .map import PosteriorMap
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Callable, Iterator, Sequence
     from logging import Logger
     from pathlib import Path
     from typing import Any, Literal
@@ -1736,6 +1736,44 @@ class TFPosteriorModel(ks.Model):
             log_prob = log_prob + self.map.log_det_jacobian(position)
         return log_prob
 
+    def _nuts_target(self) -> "Callable[[tf.Tensor], tf.Tensor]":
+        """Log-probability for the NUTS kernels, with value and gradient compiled by XLA together.
+
+        The log-prob is ~1,700 tiny kernels per evaluation, so the sampler is bound by launch
+        overhead and unfused elementwise work; XLA turns it into a few fused kernels (a real NUTS
+        chunk takes 0.34-0.38x as long and ~59% less VRAM on AMD and NVIDIA, and 0.44x on CPU;
+        ``projects/perf/FINDINGS.md`` Exp 6-7). Differentiating *across* a ``jit_compile`` boundary
+        does not work (the loop's saved activations are a TensorList, which cannot cross it), so
+        value and gradient are computed inside one cluster and handed to NUTS through
+        ``tf.custom_gradient``. Batch entries (walker, SN) are independent, so the gradient of the
+        summed log-prob with respect to ``position[w, n]`` is ``upstream[w, n] * gradient[w, n]``.
+
+        Returns:
+            A function ``position -> log_prob`` whose gradient is the precomputed one.
+        """
+        log_prob = self.unnormalized_posterior_log_prob
+
+        @tf.function(jit_compile=True)
+        def value_and_gradient(position: tf.Tensor) -> tuple[tf.Tensor, tf.Tensor]:
+            return tfp.math.value_and_gradient(log_prob, position)
+
+        @tf.custom_gradient
+        def target(position: tf.Tensor):
+            value, gradient = value_and_gradient(position)
+
+            def grad(upstream: tf.Tensor, variables: "list[tf.Variable] | None" = None):
+                d_position = upstream[..., None] * gradient
+                # NUTS differentiates with respect to the position only
+                return (
+                    (d_position, [None] * len(variables))
+                    if variables is not None
+                    else d_position
+                )
+
+            return value, grad
+
+        return target
+
     def _recompute_sample_diagnostics(
         self, samples: tf.Tensor
     ) -> tuple[tf.Tensor, tf.Tensor, tf.Tensor, tf.Tensor]:
@@ -2774,8 +2812,11 @@ class TFPosteriorModel(ks.Model):
             in sampler coordinates (unconstrained, and whitened when whitening is
             on). Pass them through ``self.map.constrain`` for physical values.
         """
+        # One target (hence one XLA function) per call: it traces the data attributes as they are
+        # now, like the kernels built below.
+        target = self._nuts_target()
         sampler_adaption = tfp.mcmc.NoUTurnSampler(
-            target_log_prob_fn=self.unnormalized_posterior_log_prob,
+            target_log_prob_fn=target,
             step_size=step,
             max_tree_depth=self.n_leapfrog_adaption,
             parallel_iterations=NPROC,
@@ -2792,7 +2833,7 @@ class TFPosteriorModel(ks.Model):
         if second_steps:
             kernel_adaption_cov = tfp.mcmc.DualAveragingStepSizeAdaptation(
                 inner_kernel=tfp.mcmc.NoUTurnSampler(
-                    target_log_prob_fn=self.unnormalized_posterior_log_prob,
+                    target_log_prob_fn=target,
                     step_size=step,
                     max_tree_depth=self.n_leapfrog_adaption_cov,
                     parallel_iterations=NPROC,
@@ -2812,7 +2853,7 @@ class TFPosteriorModel(ks.Model):
         # carries over unaffected, since none of that state depends on
         # max_tree_depth.
         sampler_run = tfp.mcmc.NoUTurnSampler(
-            target_log_prob_fn=self.unnormalized_posterior_log_prob,
+            target_log_prob_fn=target,
             step_size=step,
             max_tree_depth=self.n_leapfrog_run,
             parallel_iterations=NPROC,
@@ -2831,7 +2872,7 @@ class TFPosteriorModel(ks.Model):
             kernel_burnin = kernel_run
         else:
             sampler_burnin = tfp.mcmc.NoUTurnSampler(
-                target_log_prob_fn=self.unnormalized_posterior_log_prob,
+                target_log_prob_fn=target,
                 step_size=step,
                 max_tree_depth=self.n_leapfrog_burnin,
                 parallel_iterations=NPROC,

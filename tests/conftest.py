@@ -31,7 +31,8 @@ def _sigma_scale() -> float:
 
 @pytest.fixture(scope="session")
 def goldens_dir() -> Path:
-    return Path(__file__).parent / "goldens"
+    # SUPAERNOVA_GOLDENS_DIR writes/reads a candidate set elsewhere (as in suPAErnova_redux/tests)
+    return Path(os.environ.get("SUPAERNOVA_GOLDENS_DIR", Path(__file__).parent / "goldens"))
 
 
 @dataclass

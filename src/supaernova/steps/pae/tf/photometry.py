@@ -1,7 +1,42 @@
-from supaernova._tf import JIT_COMPILE, tf, tfp
+from supaernova._tf import tf
+
+# These functions are deliberately plain Python, not `tf.function`s. A nested `tf.function` becomes a
+# `PartitionedCall` inside an XLA cluster, and TensorFlow's constant analysis cannot tell which inputs an
+# output of a call depends on, so when the backward pass needs a value out of the forward call (a shape)
+# it marks *every* input of the call as a compile-time constant, including the decoder amplitudes. XLA
+# keys its compilation cache on the values of such arguments, so every position NUTS visited was a cache
+# miss and a fresh ~7-17 s, ~1.2 GB compile (`projects/perf/FINDINGS.md`). Called inside a
+# `tf.function` they are traced into its graph; the eager callers (data, sim, posterior setup) run
+# once, where op-by-op costs ~20 ms more per call.
 
 
-@tf.function(jit_compile=JIT_COMPILE)
+def _trapz(y: tf.Tensor, x: tf.Tensor) -> tf.Tensor:
+    """Trapezoidal rule along axis -2, written with slices.
+
+    Identical arithmetic to `tfp.math.trapz(y, x, axis=-2)`, which takes the shifted
+    views with `tf.gather`: the gradient of that is a scatter-add, which is ~8x slower
+    than eager under XLA on a GPU (158 ms vs 20 ms for a (5, 155, 13, 288, 6) tensor,
+    3.6 ms with slices). See `projects/perf/FINDINGS.md`.
+    """
+    return 0.5 * tf.reduce_sum(
+        (y[..., 1:, :] + y[..., :-1, :]) * (x[..., 1:, :] - x[..., :-1, :]), axis=-2
+    )
+
+
+def _safe_sqrt(x: tf.Tensor) -> tf.Tensor:
+    """`tf.sqrt` whose gradient is 0, not 0 * inf = NaN, where the argument is exactly 0.
+
+    The forward values are identical for x >= 0. TF's `SqrtGrad` kernel already returns 0
+    for a zero output and zero incoming gradient, but XLA computes `dy * 0.5 / y` and gives
+    NaN, so every gradient through the masked (all-zero) bins of the photometric
+    uncertainty was non-finite under XLA.
+    """
+    positive = x > 0
+    return tf.where(
+        positive, tf.sqrt(tf.where(positive, x, tf.ones_like(x))), tf.zeros_like(x)
+    )
+
+
 def _trapz_weights(wavelength: tf.Tensor) -> tf.Tensor:
     """Per-point quadrature weights of the trapezoidal rule along the wavelength axis (-2).
 
@@ -28,7 +63,6 @@ def _trapz_weights(wavelength: tf.Tensor) -> tf.Tensor:
     )
 
 
-@tf.function(jit_compile=JIT_COMPILE)
 def photometry_amplitude_setup(
     wavelength: tf.Tensor,
     throughput: tf.Tensor,
@@ -36,7 +70,7 @@ def photometry_amplitude_setup(
     wavelength = tf.cast(wavelength, tf.float32)
     throughput = tf.cast(throughput, tf.float32)
     # (n_sn, n_spec, 1, n_filters)
-    denom = tfp.math.trapz(throughput * wavelength, wavelength, axis=-2)[..., None, :]
+    denom = _trapz(throughput * wavelength, wavelength)[..., None, :]
     amp_mask = tf.cast(
         tf.where(denom == 0, tf.zeros_like(denom), tf.ones_like(denom)), tf.bool
     )
@@ -45,7 +79,6 @@ def photometry_amplitude_setup(
     return denom, amp_mask
 
 
-@tf.function(jit_compile=JIT_COMPILE)
 def photometry_amplitude(
     wavelength: tf.Tensor,
     amplitude: tf.Tensor,
@@ -62,11 +95,7 @@ def photometry_amplitude(
         denom, amp_mask = cached
 
     # (n_sn, n_spec, 1, n_filters)
-    numer = tfp.math.trapz(
-        amplitude * throughput * wavelength,
-        wavelength,
-        axis=-2,
-    )[..., None, :]
+    numer = _trapz(amplitude * throughput * wavelength, wavelength)[..., None, :]
 
     # (n_sn, n_spec, n_wl, n_filters)
     phot_amp = numer / denom
@@ -81,7 +110,6 @@ def photometry_amplitude(
     return phot_amp
 
 
-@tf.function(jit_compile=JIT_COMPILE)
 def photometry_sigma_setup(
     wavelength: tf.Tensor,
     throughput: tf.Tensor,
@@ -102,7 +130,6 @@ def photometry_sigma_setup(
     return denom_sigma, sigma_mask
 
 
-@tf.function(jit_compile=JIT_COMPILE)
 def photometry_sigma(
     wavelength: tf.Tensor,
     sigma: tf.Tensor,
@@ -134,25 +161,24 @@ def photometry_sigma(
 
     # (n_sn, n_spec, 1, n_filters)
     # A filter with no throughput carries no band
-    phot_sigma = tf.sqrt(numer_sigma / denom_sigma)
+    phot_sigma = _safe_sqrt(numer_sigma / denom_sigma)
     phot_sigma = tf.where(sigma_mask, phot_sigma, tf.zeros_like(phot_sigma))
 
     # Put the uncertainty only at the effective wavelength bin,
     # matching the phot_amp construction
     # (n_sn, n_spec, n_wl, n_filters)
-    phot_sigma = tf.sqrt(
+    phot_sigma = _safe_sqrt(
         tf.square(spec_mask * sigma)
         + tf.square(phot_mask * effective_wavelength * phot_sigma)
     )
 
     # Same reduction as phot_amp
     # (n_sn, n_spec, n_wl)
-    phot_sigma = tf.sqrt(tf.reduce_sum(tf.square(phot_sigma), axis=-1))
+    phot_sigma = _safe_sqrt(tf.reduce_sum(tf.square(phot_sigma), axis=-1))
 
     return phot_sigma
 
 
-@tf.function(jit_compile=JIT_COMPILE)
 def photometry(
     wavelength: tf.Tensor,
     amplitude: tf.Tensor,

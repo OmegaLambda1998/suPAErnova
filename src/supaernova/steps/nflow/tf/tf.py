@@ -143,6 +143,38 @@ def build_flow_bijectors(
     )
 
 
+def permutation_gather_index(permute: "tfb.Chain", n: int) -> "tf.Tensor | None":
+    """One gather index equal to ``permute.inverse``, or ``None`` if that is not possible.
+
+    ``Permute.inverse`` evaluates ``tf.math.invert_permutation``, which XLA compiles wrongly on GPU
+    (AMD and NVIDIA alike, exact on CPU; ``projects/perf/FINDINGS.md`` Exp 6), and the chain of
+    identical permutations is a single fixed permutation anyway: ``permute.inverse(u)`` equals
+    ``tf.gather(u, index, axis=-1)`` exactly, with one op in place of two per link.
+
+    Returns ``None``, so that the caller keeps using the chain itself, if a link is not a ``Permute``
+    over the last axis with a static permutation, or (when running eagerly) if the gather disagrees
+    with the chain on a probe tensor.
+    """
+    index = np.arange(n)
+    for bijector in permute.bijectors:  # `Chain.inverse` applies `bijectors[0]` first
+        if not isinstance(bijector, tfb.Permute) or bijector.axis != -1:
+            return None
+        permutation = tf.get_static_value(bijector.permutation)
+        if permutation is None or sorted(permutation.tolist()) != list(range(n)):
+            return None
+        index = index[np.argsort(permutation)]
+    gather_index = tf.constant(index, dtype=tf.int32)
+    if tf.executing_eagerly():
+        probe = tf.random.stateless_normal([3, n], seed=[1, 2])
+        if not bool(
+            tf.reduce_all(
+                permute.inverse(probe) == tf.gather(probe, gather_index, axis=-1)
+            )
+        ):
+            return None
+    return gather_index
+
+
 @ks.utils.register_keras_serializable("SuPAErnova")
 class TFNFlowModel(ks.Model):
     def __init__(
@@ -301,6 +333,7 @@ class TFNFlowModel(ks.Model):
 
         # --- Layers ---
         self.permute: tfb.Chain
+        self.permute_index: tf.Tensor | None = None
         self.flow: tfd.TransformedDistribution
 
         self._get_latents()
@@ -324,6 +357,7 @@ class TFNFlowModel(ks.Model):
             std=std,
         )
         self.permute = permute
+        self.permute_index = permutation_gather_index(permute, self.n_flow_latents)
 
         gaussian = tfd.MultivariateNormalDiag(
             loc=tf.zeros(self.n_flow_latents),
@@ -389,7 +423,11 @@ class TFNFlowModel(ks.Model):
     def u_to_z(self, inputs: tf.Tensor, *, permute: bool = False) -> tf.Tensor:
         # If permute is True, then the incoming u_latents need to be permuted correctly
         if permute:
-            inputs = self.permute.inverse(inputs)
+            inputs = (
+                self.permute.inverse(inputs)
+                if self.permute_index is None
+                else tf.gather(inputs, self.permute_index, axis=-1)
+            )
         return self.flow.bijector.forward(inputs)
 
     def z_to_u(self, inputs: tf.Tensor, *, permute: bool = False) -> tf.Tensor:
