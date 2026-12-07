@@ -1,3 +1,6 @@
 __pycache__
 uv.lock
 graphify-out
+# Claude-specific notes (referenced from the untracked SNPAE/CLAUDE.md)
+PAE_NOTES.md
+SIM_POSTERIOR_NOTES.md
