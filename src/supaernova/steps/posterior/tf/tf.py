@@ -460,9 +460,14 @@ class TFPosteriorModel(ks.Model):
         else:
             sigma_recon = self.sigma_recon
 
+        # `input_sigma` is -HUGE at masked pixels, and a photometric row is unmasked only at
+        # its band's effective-wavelength bin. `photometry` integrates the model error over
+        # the whole filter, so the sentinel must not reach the scale: it made every band's
+        # model sigma ~1e3 and the likelihood flat in every parameter.
+        scale_sigma = tf.where(posterior_mask, input_sigma, tf.zeros_like(input_sigma))
         synth_scale = (
             tf.math.maximum(
-                tf.sqrt(synth_amp * synth_amp + input_sigma * input_sigma), eps
+                tf.sqrt(synth_amp * synth_amp + scale_sigma * scale_sigma), eps
             )
             if self.fractional_error
             else 1
