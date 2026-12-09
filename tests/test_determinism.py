@@ -10,7 +10,11 @@ import numpy as np
 import pytest
 
 from supaernova.testing import golden
-from supaernova.testing.fingerprints import nflow_fingerprint, pae_fingerprint
+from supaernova.testing.fingerprints import (
+    nflow_fingerprint,
+    pae_fingerprint,
+    posterior_fingerprint,
+)
 
 pytestmark = pytest.mark.fingerprint
 
@@ -30,6 +34,14 @@ def test_nflow_evaluation_is_deterministic(pipeline):
     results = pipeline.run.nflow_step.results["NFlow"]
     step = pipeline.run.nflow_step.variants["NFlow"]
     _same(nflow_fingerprint(step, results), nflow_fingerprint(step, results))
+
+
+@pytest.mark.parametrize("name", ["PhotPosterior", "OnlyPhotSimPosterior"])
+def test_photometric_posterior_evaluation_is_deterministic(pipeline, name):
+    """The photometric likelihood (and its no-spectra fallback) at fixed positions."""
+    results = pipeline.run.posterior_step.results[name]
+    step = pipeline.run.posterior_step.variants[name]
+    _same(posterior_fingerprint(step, results), posterior_fingerprint(step, results))
 
 
 def test_goldens_have_no_nan_only_targets(goldens_dir):

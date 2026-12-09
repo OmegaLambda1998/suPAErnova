@@ -32,6 +32,7 @@ PRIORITY = (
     "log_prob",
     "log_like",
     "log_prior",
+    "phot",
 )
 
 

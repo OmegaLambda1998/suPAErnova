@@ -11,6 +11,14 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+# CPU forcing has to happen here, before anything imports TensorFlow: `supaernova._tf`
+# enumerates the GPUs when the package is imported (which loading the plugin below does), so
+# the plugin's own `pytest_configure` is too late. Without it the tests run on a GPU if there
+# is one, and the goldens would be tied to that vendor. SUPAERNOVA_TEST_GPU=1 opts out.
+if not os.environ.get("SUPAERNOVA_TEST_GPU"):
+    for _var in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"):
+        os.environ[_var] = "-1"
+
 pytest_plugins = ["supaernova.testing.plugin"]
 
 import synthetic
@@ -32,7 +40,9 @@ def _sigma_scale() -> float:
 @pytest.fixture(scope="session")
 def goldens_dir() -> Path:
     # SUPAERNOVA_GOLDENS_DIR writes/reads a candidate set elsewhere (as in suPAErnova_redux/tests)
-    return Path(os.environ.get("SUPAERNOVA_GOLDENS_DIR", Path(__file__).parent / "goldens"))
+    return Path(
+        os.environ.get("SUPAERNOVA_GOLDENS_DIR", Path(__file__).parent / "goldens")
+    )
 
 
 @dataclass

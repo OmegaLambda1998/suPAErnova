@@ -19,6 +19,71 @@ N_WL = 48
 # Spectra per SN, varied so that spectral masking hits SNe with few and many spectra
 N_SPEC = [14, 11, 6, 4, 12, 3, 5, 9]
 WL = np.logspace(np.log10(3300.0), np.log10(8600.0), N_WL)
+# Photometric bands: name -> (centre, width) in Angstrom, all inside the grid. Deterministic
+# Gaussians, so they draw nothing from the rng stream below
+FILTERS = {"SynB": (4400.0, 500.0), "SynV": (5500.0, 600.0), "SynR": (6500.0, 700.0)}
+FILTER_PATHS = [f"filters/{name}" for name in FILTERS]
+
+
+def write_filters(root: Path) -> None:
+    """Filter files in the `Filter` format: the zero point, then `wavelength throughput`."""
+    (root / "filters").mkdir(parents=True, exist_ok=True)
+    grid = np.linspace(3300.0, 8600.0, 200)
+    for i, (name, (centre, width)) in enumerate(FILTERS.items()):
+        tp = np.exp(-0.5 * ((grid - centre) / width) ** 2)
+        # Compact support strictly inside the wavelength grid: real photometry needs the whole
+        # filter inside it (a band that reaches the edge is dropped), unlike photometry
+        # synthesised from spectra
+        tp[np.abs(grid - centre) > 2 * width] = 0.0
+        lines = [f"{20.0 + 0.1 * i:.3f}"] + [
+            f"{w:.2f} {t:.5f}" for w, t in zip(grid, tp)
+        ]
+        (root / "filters" / name).write_text("\n".join(lines) + "\n")
+
+
+# SNe that get real photometric rows in `meta_phot.csv`: spectra + 3 bands must still fit the
+# PAE's `spec_dim` (the largest SN has 14 rows), so SNe with more than 11 spectra get none
+PHOT_ROWS_MAX_SPECTRA = 11
+REAL_PHOT_ROWS = sum(n <= PHOT_ROWS_MAX_SPECTRA for n in N_SPEC) * len(FILTERS)
+
+
+def write_real_photometry(root: Path, rows: list[dict[str, Any]]) -> None:
+    """`meta_phot.csv`: the spectra of `meta.csv` plus photometric observations with a `filt`.
+
+    This is the data step's *real photometry* path (`interpolate_photometry`: a row's flux is
+    moved onto the bin nearest its filter's effective wavelength), as opposed to photometry
+    synthesised from spectra. One epoch per SN, 0.7 d after its first spectrum, one row per
+    band; a separate rng, so `meta.csv` and the spectra are untouched.
+    """
+    rng = np.random.default_rng(SEED + 1)
+    phot_dir = root / "photometry"
+    phot_dir.mkdir(parents=True, exist_ok=True)
+    out = list(rows)
+    for sn in dict.fromkeys(r["sn"] for r in rows):
+        sn_rows = [r for r in rows if r["sn"] == sn]
+        if len(sn_rows) > PHOT_ROWS_MAX_SPECTRA:
+            continue
+        first = sn_rows[0]
+        phase = first["phase"] + 0.7
+        for band in FILTERS:
+            shape = np.exp(-0.5 * ((WL - 5500.0) / (1500.0 + 20 * phase)) ** 2)
+            flux = np.clip(1.5 * (1 + 0.1 * first["c"]) * shape, 0.02, None)
+            sigma = 0.02 * flux + 0.005
+            flux = flux + sigma * rng.normal(size=N_WL)
+            path = phot_dir / f"{sn}_{band}.txt"
+            pd.DataFrame({"wave": WL, "flux": flux, "sigma": sigma}).to_csv(
+                path, index=False
+            )
+            out.append(
+                {
+                    **first,
+                    "id": f"{sn}_{band}",
+                    "phase": phase,
+                    "path": str(path),
+                    "filt": band,
+                }
+            )
+    pd.DataFrame(out).to_csv(root / "meta_phot.csv", index=False)
 
 
 def write_raw_inputs(root: Path, sigma_scale: float = 1.0) -> dict[str, Any]:
@@ -26,6 +91,7 @@ def write_raw_inputs(root: Path, sigma_scale: float = 1.0) -> dict[str, Any]:
 
     `sigma_scale` multiplies the written sigma (sensitivity experiments only).
     """
+    write_filters(root)
     rng = np.random.default_rng(SEED)
     spec_dir = root / "spectra"
     spec_dir.mkdir(parents=True, exist_ok=True)
@@ -80,6 +146,7 @@ def write_raw_inputs(root: Path, sigma_scale: float = 1.0) -> dict[str, Any]:
     (root / "split.toml").write_text(
         f"[0]\ntrain = {train!r}\ntest = {test!r}\nvalidate = []\n".replace("'", '"')
     )
+    write_real_photometry(root, rows)
     return {"names": names, "train": train, "test": test}
 
 
@@ -103,7 +170,28 @@ def data_config(root: Path, **overrides: Any) -> dict[str, Any]:
         "analysis": {"skip": True},
     }
     base.update(overrides)
-    return {"data": {"name": "DataStep", "base": base}}
+    # Photometry synthesised from the spectra through the filters (`filt` is not in meta.csv):
+    # spectra and photometry on alternating epochs, then photometry only
+    phot: dict[str, Any] = {
+        "external": False,
+        "filters": FILTER_PATHS,
+        "spec_every": 2,
+        "spec_offset": 0,
+        "phot_every": 2,
+        "phot_offset": 1,
+    }
+    variants = [
+        {"name": "PhotData", **phot},
+        {"name": "OnlyPhotData", "n_spectra": 0, **phot},
+        # Real photometric observations (a `filt` per row), mixed with the spectra
+        {
+            "name": "RealPhotData",
+            "external": False,
+            "meta": "meta_phot.csv",
+            "filters": FILTER_PATHS,
+        },
+    ]
+    return {"data": {"name": "DataStep", "base": base, "variant": variants}}
 
 
 def pae_config(epochs: int = 10, **overrides: Any) -> dict[str, Any]:
@@ -177,7 +265,28 @@ def sim_config(**overrides: Any) -> dict[str, Any]:
         "analysis": {"skip": True},
     }
     base.update(overrides)
-    return {"sim": {"name": "SimStep", "base": base}}
+    # Rest-frame filters, every second epoch as photometry (offset 1), the others spectra
+    phot: dict[str, Any] = {
+        "external": False,
+        "filters": FILTER_PATHS,
+        "rest_frame_filters": True,
+        "phot_cadence": {name: 10 for name in FILTERS},
+        "phot_offset": {name: 1 for name in FILTERS},
+        "spec_cadence": 10,
+        "spec_offset": 0,
+    }
+    variants = [
+        {"name": "PhotSim", **phot},
+        {"name": "OnlyPhotSim", "n_spectra": 0, **phot},
+        # Non-zero true dM and dp drawn from the PAE's latent prior
+        {
+            "name": "PhotSampledSim",
+            "sample_delta_m": True,
+            "sample_delta_p": True,
+            **phot,
+        },
+    ]
+    return {"sim": {"name": "SimStep", "base": base, "variant": variants}}
 
 
 def posterior_config(**overrides: Any) -> dict[str, Any]:
@@ -221,4 +330,13 @@ def posterior_config(**overrides: Any) -> dict[str, Any]:
         "train_subset": True,
         "test_subset": False,
     }
-    return {"posterior": {"name": "PosteriorStep", "base": base, "variant": [sim]}}
+    variants = [
+        sim,
+        # Real (test) SNe with synthesised photometry, then the two simulated photometric sets
+        {"external": False, "name": "PhotPosterior", "data": "PhotData"},
+        {**sim, "name": "PhotSimPosterior", "data": "PhotSim"},
+        {**sim, "name": "OnlyPhotSimPosterior", "data": "OnlyPhotSim"},
+        {"external": False, "name": "RealPhotPosterior", "data": "RealPhotData"},
+        {**sim, "name": "PhotSampledSimPosterior", "data": "PhotSampledSim"},
+    ]
+    return {"posterior": {"name": "PosteriorStep", "base": base, "variant": variants}}

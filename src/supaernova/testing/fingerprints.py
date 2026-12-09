@@ -99,6 +99,45 @@ def data_fingerprint(npz_path: Path) -> dict[str, Any]:
         n_spec = d["spec_mask"].astype(bool).sum(axis=(1, 2))
         out["n_spectra_per_sn"] = summarise(n_spec)
         out["n_sn"] = int(d["sn_mask"].shape[0])
+    # Only with filters (the last throughput axis is [filters..., spectrum]): a spectra-only
+    # file gets no extra keys, so goldens recorded before photometry was covered still match
+    if "throughput" in d.files and d["throughput"].shape[-1] > 1:
+        out["phot"] = _phot_fingerprint(d)
+    return out
+
+
+def _phot_fingerprint(d: Any) -> dict[str, Any]:
+    """Photometric points per filter, their amplitude/sigma, and rows per SN."""
+    n_filters = d["throughput"].shape[-1] - 1
+    # `spec_mask` flags rows that hold an observation; `spectra_mask` / `phot_mask` split those
+    # into spectra and photometry
+    phot = d["phot_mask"].astype(bool)  # (sn, spec, 1)
+    # `spectra_mask` alone is also true for empty padding slots in real-photometry data
+    # (`~is_phot`), so spectrum rows are those that exist as well
+    spec = d["spectra_mask"].astype(bool) & d["spec_mask"].astype(bool)
+    # The effective wavelength is one-hot over filters, so the band of a row is its argmax
+    band = np.argmax(d["effective_wavelength"] > 0, axis=-1)  # (sn, spec, wl)
+    on_band = (d["effective_wavelength"] > 0).any(axis=-1)
+    point = (
+        phot & on_band & d["mask"].astype(bool)
+    )  # photometric pixels, (sn, spec, wl)
+    out: dict[str, Any] = {
+        "n_filters": n_filters,
+        "n_phot_rows": int(phot.sum()),
+        "n_spec_rows": int(spec.sum()),
+        "n_points": int(point.sum()),
+        "phot_per_sn": summarise(phot.sum(axis=(1, 2))),
+        "spec_per_sn": summarise(spec.sum(axis=(1, 2))),
+        "n_sn_phot_only": int(
+            ((phot.sum(axis=(1, 2)) > 0) & (spec.sum(axis=(1, 2)) == 0)).sum()
+        ),
+        "per_filter": {
+            f"f{i}": int((point & (band == i)).sum()) for i in range(n_filters + 1)
+        },
+    }
+    if point.any():
+        out["amp_median"] = float(np.median(d["amplitude"][point]))
+        out["sigma_median"] = float(np.median(d["sigma"][point]))
     return out
 
 

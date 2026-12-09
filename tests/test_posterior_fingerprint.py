@@ -4,8 +4,18 @@ from supaernova.testing.fingerprints import posterior_fingerprint
 
 pytestmark = pytest.mark.fingerprint
 
-# Variant name -> golden name: real (test) SNe, and the simulated SNe
-VARIANTS = {"Posterior": "posterior", "SimPosterior": "sim_posterior"}
+# Variant name -> golden name: real (test) SNe and the simulated SNe, then the same with
+# photometry (real SNe with synthesised photometry; simulated spectra + photometry and
+# photometry only), which take the posterior's photometric branch
+VARIANTS = {
+    "Posterior": "posterior",
+    "SimPosterior": "sim_posterior",
+    "PhotPosterior": "phot_posterior",
+    "PhotSimPosterior": "phot_sim_posterior",
+    "OnlyPhotSimPosterior": "only_phot_sim_posterior",
+    "RealPhotPosterior": "real_phot_posterior",
+    "PhotSampledSimPosterior": "phot_sampled_sim_posterior",
+}
 
 
 @pytest.mark.parametrize("name", VARIANTS)
