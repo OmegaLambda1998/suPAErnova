@@ -1,4 +1,4 @@
-"""Guards for the pieces that make the posterior's NUTS target compile under XLA (projects/perf/FINDINGS.md, Exp 6-8).
+"""Guards for the pieces that make the posterior's NUTS target compile under XLA.
 
 Each is a bit-identical (or exactly characterised) replacement for something XLA gets wrong or runs badly on a GPU:
 

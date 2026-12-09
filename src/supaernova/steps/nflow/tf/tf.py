@@ -147,7 +147,7 @@ def permutation_gather_index(permute: "tfb.Chain", n: int) -> "tf.Tensor | None"
     """One gather index equal to ``permute.inverse``, or ``None`` if that is not possible.
 
     ``Permute.inverse`` evaluates ``tf.math.invert_permutation``, which XLA compiles wrongly on GPU
-    (AMD and NVIDIA alike, exact on CPU; ``projects/perf/FINDINGS.md`` Exp 6), and the chain of
+    (it is exact on CPU), and the chain of
     identical permutations is a single fixed permutation anyway: ``permute.inverse(u)`` equals
     ``tf.gather(u, index, axis=-1)`` exactly, with one op in place of two per link.
 
@@ -295,10 +295,6 @@ class TFNFlowModel(ks.Model):
         self.lr_decay_steps: int = lr_decay_steps
         self.lr_decay_rate: float = self.options.lr_decay_rate
 
-        self.ema_steps: int = self.options.ema_steps
-        self.ema_momentum: float = self.options.ema_momentum
-
-        self.latent_offset_scale = self.options.latent_offset_scale
         self.loss_covariance_penalty = self.options.loss_covariance_penalty
 
         self.activation: Callable[[tf.Tensor], tf.Tensor] | None = (
@@ -391,12 +387,11 @@ class TFNFlowModel(ks.Model):
         phys_latents = inputs[1]
         phys_latents = tf.boolean_mask(phys_latents, mask)
 
-        if training and self.latent_offset_scale > 0:
+        if training:
             latents_std = tf.math.reduce_std(latents, axis=0)
             latents_offset = (
                 self.rng.normal(tf.shape(latents))
                 * latents_std
-                * self.latent_offset_scale
                 * tf.pow(10.0, -(1 - (self.optimizer.learning_rate / self.lr)))
             )
             latents += latents_offset
@@ -671,9 +666,6 @@ class TFNFlowModel(ks.Model):
                 beta_2=0.999,
                 amsgrad=True,
                 clipnorm=3,
-                use_ema=self.ema_steps > 0,
-                ema_momentum=self.ema_momentum,
-                ema_overwrite_frequency=self.ema_steps,
             )
 
             loss = self._loss

@@ -111,11 +111,7 @@ class NFlowConfig(BackendConfig):
     lr_decay_steps: PositiveInt | PositiveFloat = 100000
     lr_decay_rate: PositiveFloat = 0.1
 
-    latent_offset_scale: PositiveFloat = 1.0
     loss_covariance_penalty: NonNegativeFloat = 1
-
-    ema_steps: NonNegativeInt = 0
-    ema_momentum: PositiveFloat = 0.999
 
     batch_normalisation: bool = False
     # Scale on the learnable sinh-arcsinh (skew, tail weight) parameters of ΔAᵥ; under Adam this is the same as a

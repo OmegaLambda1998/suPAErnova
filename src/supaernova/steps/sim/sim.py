@@ -452,7 +452,7 @@ class Sim(Step[SimConfig]):
         # ReLU-zeroed, synthetic pixels σ ≈ 0, which background-dominated real
         # spectra never have. Real σ is heavy-tailed (a few noisy spectra), so
         # rather than least squares over every point, which tracks the mean σ²
-        # and overshoots the typical σ by ~1.5x, fit a line through the median
+        # and overshoots the typical σ, fit a line through the median
         # (amp², σ²) of `n_noise_groups` equal-count flux groups.
         n_noise_groups = 5
 

@@ -88,7 +88,6 @@ class TFPosteriorModel(ks.Model):
         self.subset: Literal["train", "test"] = subset
         self.u_latent_bounds = config.u_latent_bounds[self.subset]
         self.delta_m_support: float | None = config.delta_m_support
-        self.generalised_u_latents: float = config.generalised_u_latents
 
         self.min_phase = config.min_phase
         self.max_phase = config.max_phase
@@ -171,17 +170,12 @@ class TFPosteriorModel(ks.Model):
             n_walkers = int(NPROC * n_walkers)
         self.n_walkers = n_walkers
         self.n_chains = 1
-        self.log_likelihood_scale = self.options.log_likelihood_scale
-        self.log_likelihood_spec_sum = self.options.log_likelihood_spec_sum
-        self.log_likelihood_sum = self.options.log_likelihood_sum
         self.covariance_window: float = self.options.covariance_window
         self.init_dispersion: float = self.options.init_dispersion
         self.laplace_chunk: int = self.options.laplace_chunk
         # Whitened step size: NUTS starts every coordinate at this fraction of a
         # posterior standard deviation and dual averaging adapts from there
         self.whitened_step_size: float = 0.5
-        self.fractional_error = self.options.fractional_error
-        self.weighted_error = self.options.weighted_error
 
         # MAP Variables
         self.map: PosteriorMap
@@ -465,12 +459,8 @@ class TFPosteriorModel(ks.Model):
         # the whole filter, so the sentinel must not reach the scale: it made every band's
         # model sigma ~1e3 and the likelihood flat in every parameter.
         scale_sigma = tf.where(posterior_mask, input_sigma, tf.zeros_like(input_sigma))
-        synth_scale = (
-            tf.math.maximum(
-                tf.sqrt(synth_amp * synth_amp + scale_sigma * scale_sigma), eps
-            )
-            if self.fractional_error
-            else 1
+        synth_scale = tf.math.maximum(
+            tf.sqrt(synth_amp * synth_amp + scale_sigma * scale_sigma), eps
         )
         # Model error, treated as independent per pixel and integrated through the
         # filters like any other sigma. `input_sigma` must not go through
@@ -526,18 +516,7 @@ class TFPosteriorModel(ks.Model):
             ),
             axis=-1,
         )
-        log_likelihood_spec_sum = tf.math.maximum(
-            tf.math.count_nonzero(
-                posterior_mask,
-                axis=-1,
-                dtype=log_likelihood_wl.dtype,
-            ),
-            1,
-        )
-
-        log_likelihood_spec = log_likelihood_spec_num  # / log_likelihood_spec_sum
-        if self.log_likelihood_spec_sum:
-            log_likelihood_spec /= log_likelihood_spec_sum
+        log_likelihood_spec = log_likelihood_spec_num
 
         log_likelihood_num = tf.reduce_sum(
             tf.where(
@@ -547,18 +526,7 @@ class TFPosteriorModel(ks.Model):
             ),
             axis=-1,
         )
-        log_likelihood_sum = tf.math.maximum(
-            tf.math.count_nonzero(
-                mask_spec,
-                axis=-1,
-                dtype=log_likelihood_spec.dtype,
-            ),
-            1,
-        )
-
-        log_likelihood = self.log_likelihood_scale * log_likelihood_num
-        if self.log_likelihood_sum:
-            log_likelihood /= log_likelihood_sum
+        log_likelihood = log_likelihood_num
 
         # Ignore likelihood of fully masked SN
         log_likelihood = tf.where(
@@ -1744,10 +1712,9 @@ class TFPosteriorModel(ks.Model):
     def _nuts_target(self) -> "Callable[[tf.Tensor], tf.Tensor]":
         """Log-probability for the NUTS kernels, with value and gradient compiled by XLA together.
 
-        The log-prob is ~1,700 tiny kernels per evaluation, so the sampler is bound by launch
-        overhead and unfused elementwise work; XLA turns it into a few fused kernels (a real NUTS
-        chunk takes 0.34-0.38x as long and ~59% less VRAM on AMD and NVIDIA, and 0.44x on CPU;
-        ``projects/perf/FINDINGS.md`` Exp 6-7). Differentiating *across* a ``jit_compile`` boundary
+        The log-prob is made of very many tiny kernels, so the sampler is bound by launch
+        overhead and unfused elementwise work; XLA turns it into a few fused kernels, which is
+        faster and needs less memory. Differentiating *across* a ``jit_compile`` boundary
         does not work (the loop's saved activations are a TensorList, which cannot cross it), so
         value and gradient are computed inside one cluster and handed to NUTS through
         ``tf.custom_gradient``. Batch entries (walker, SN) are independent, so the gradient of the

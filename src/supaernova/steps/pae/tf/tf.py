@@ -1885,10 +1885,6 @@ class TFPAEModel(ks.Model):
         ],
         min_phase: float,
         max_phase: float,
-        *,
-        fractional_error: bool = False,
-        weighted_error: bool = False,
-        measurement_error: bool = False,
     ) -> tuple[tf.Tensor, tf.Tensor, tf.Tensor]:
         (
             phase,
@@ -1973,18 +1969,10 @@ class TFPAEModel(ks.Model):
         error = tf.abs(amp_true - amp_pred)
         eps = ks.backend.epsilon()
 
-        meas_error = d_amp
-        weights = tf.ones_like(error)
-        if weighted_error:
-            weights = 1 / tf.math.maximum(d_amp, eps)
-        if fractional_error:
-            scale = tf.math.maximum(tf.sqrt(amp_pred * amp_pred + d_amp * d_amp), eps)
-            error /= scale
-            meas_error /= scale
-            # if weighted_error:
-            #     weights *= scale
-        if not measurement_error:
-            meas_error *= 0
+        weights = 1 / tf.math.maximum(d_amp, eps)
+        scale = tf.math.maximum(tf.sqrt(amp_pred * amp_pred + d_amp * d_amp), eps)
+        error /= scale
+        meas_error = d_amp / scale
 
         bin_indices = tf.reshape(
             (
@@ -2021,14 +2009,6 @@ class TFPAEModel(ks.Model):
                 ),
                 axis=0,
             )
-            # meas_numerator = tf.reduce_sum(
-            #     tf.where(
-            #         bin_mask,
-            #         bin_weights * bin_meas_error * bin_meas_error,
-            #         tf.zeros_like(bin_meas_error),
-            #     ),
-            #     axis=0,
-            # )
             denominator = tf.math.maximum(
                 tf.reduce_sum(
                     tf.where(bin_mask, bin_weights, tf.zeros_like(bin_error)),
@@ -2037,9 +2017,6 @@ class TFPAEModel(ks.Model):
                 eps,
             )
             var = numerator / denominator
-            # meas_var = (meas_numerator / denominator) if measurement_error else 0
-            # total_var = tf.math.maximum(var - meas_var, 0)
-            # rms_error = tf.sqrt(total_var)
             rms_error = tf.sqrt(var)
             binned_error = binned_error.write(bin_id, rms_error)
 

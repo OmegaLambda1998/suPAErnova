@@ -5,18 +5,16 @@ from supaernova._tf import tf
 # output of a call depends on, so when the backward pass needs a value out of the forward call (a shape)
 # it marks *every* input of the call as a compile-time constant, including the decoder amplitudes. XLA
 # keys its compilation cache on the values of such arguments, so every position NUTS visited was a cache
-# miss and a fresh ~7-17 s, ~1.2 GB compile (`projects/perf/FINDINGS.md`). Called inside a
-# `tf.function` they are traced into its graph; the eager callers (data, sim, posterior setup) run
-# once, where op-by-op costs ~20 ms more per call.
+# miss and a fresh compile. Called inside a `tf.function` they are traced into its graph; the eager
+# callers (data, sim, posterior setup) run once, where op-by-op execution costs little.
 
 
 def _trapz(y: tf.Tensor, x: tf.Tensor) -> tf.Tensor:
     """Trapezoidal rule along axis -2, written with slices.
 
     Identical arithmetic to `tfp.math.trapz(y, x, axis=-2)`, which takes the shifted
-    views with `tf.gather`: the gradient of that is a scatter-add, which is ~8x slower
-    than eager under XLA on a GPU (158 ms vs 20 ms for a (5, 155, 13, 288, 6) tensor,
-    3.6 ms with slices). See `projects/perf/FINDINGS.md`.
+    views with `tf.gather`: the gradient of that is a scatter-add, which is far slower
+    than slicing under XLA on a GPU.
     """
     return 0.5 * tf.reduce_sum(
         (y[..., 1:, :] + y[..., :-1, :]) * (x[..., 1:, :] - x[..., :-1, :]), axis=-2

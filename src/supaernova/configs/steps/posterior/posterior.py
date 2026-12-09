@@ -222,9 +222,6 @@ class PosteriorConfig(BackendConfig):
     # Write an intermediate checkpoint after every chunk so an interrupted
     # HMC run can resume without repeating completed burn-in / sampling.
     checkpoint_hmc: bool = True
-    log_likelihood_scale: PositiveFloat = 1.0
-    log_likelihood_spec_sum: bool = False
-    log_likelihood_sum: bool = False
     # The sampler works per SN in a whitened frame: it starts from the Cholesky-like factor of the Laplace (MAP
     # Hessian) covariance (a dense per-SN mass matrix), then re-whitens from the samples of the first
     # `covariance_window` fraction of adaption and finishes adaption there.
@@ -235,11 +232,6 @@ class PosteriorConfig(BackendConfig):
     # model's second derivatives are non-finite). `laplace_chunk` SNe are
     # processed at a time to bound memory (0 = all at once).
     laplace_chunk: NonNegativeInt = 0
-    fractional_error: bool = True
-    weighted_error: bool = True
-    measurement_error: bool = True
-    reconstruction_error: Literal["train", "test", "combined", "match"] = "combined"
-    generalised_u_latents: float = 1
     # --- Optional ---
     debug: bool = False
     profile: bool = True

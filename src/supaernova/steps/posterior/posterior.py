@@ -77,14 +77,6 @@ class Posterior(ModelStep[PosteriorConfig]):
         self.target_acceptance_rate: float = self.options.target_acceptance_rate
         self.random_initial_positions: bool = self.options.random_initial_positions
 
-        self.fractional_error: bool = self.options.fractional_error
-        self.weighted_error: bool = self.options.weighted_error
-        self.measurement_error: bool = self.options.measurement_error
-        self.reconstruction_error: Literal["train", "test", "match", "combined"] = (
-            self.options.reconstruction_error
-        )
-
-        self.generalised_u_latents: float = self.options.generalised_u_latents
         self.u_delta_av_min: float = self.options.u_delta_av_min
         self.u_delta_av_max: float = self.options.u_delta_av_max
         self.u_delta_av_start: float = self.options.u_delta_av_start
@@ -433,15 +425,7 @@ class Posterior(ModelStep[PosteriorConfig]):
 
             # --- Reconstruction Error ---
             stage = self.pae.stage
-            stage_subset = self.reconstruction_error
-            if stage_subset == "match":
-                stage_subset = subset
-            if stage_subset == "combined":
-                stage_subset = ""
-            else:
-                stage_subset += "_"
-
-            subset_data = getattr(stage, f"{stage_subset}data")
+            subset_data = stage.data
             phase = subset_data.phase
             amplitude = subset_data.amplitude
             sigma = subset_data.sigma
@@ -450,10 +434,10 @@ class Posterior(ModelStep[PosteriorConfig]):
             effective_wavelength = subset_data.effective_wavelength
             spectra_mask = subset_data.spectra_mask
             phot_mask = subset_data.phot_mask
-            mask = getattr(stage, f"{stage_subset}mask")
-            sn_mask = getattr(stage, f"{stage_subset}sn_mask")
-            spec_mask = getattr(stage, f"{stage_subset}spec_mask")
-            wl_mask = getattr(stage, f"{stage_subset}wl_mask")
+            mask = stage.mask
+            sn_mask = stage.sn_mask
+            spec_mask = stage.spec_mask
+            wl_mask = stage.wl_mask
 
             recon_error, _, recon_error_centers = pae.model.recon_error(
                 (
@@ -473,9 +457,6 @@ class Posterior(ModelStep[PosteriorConfig]):
                 ),
                 pae.min_phase,
                 pae.max_phase,
-                fractional_error=self.fractional_error,
-                weighted_error=self.weighted_error,
-                measurement_error=self.measurement_error,
             )
 
             self.recon_error[subset] = recon_error
