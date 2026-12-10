@@ -6,10 +6,11 @@ from typing import (
     override,
 )
 
+import numpy as np
 from tqdm.keras import TqdmCallback
 
 from supaernova._tf import HUGE, JIT_COMPILE, EarlyStopping, clear_session, ks, tf, tfp
-from supaernova.steps.pae.tf.photometry import photometry
+from supaernova.steps.pae.tf.photometry import _trapz_weights, photometry
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -1885,7 +1886,17 @@ class TFPAEModel(ks.Model):
         ],
         min_phase: float,
         max_phase: float,
-    ) -> tuple[tf.Tensor, tf.Tensor, tf.Tensor]:
+        filters: "npt.NDArray[np.floating] | None" = None,
+    ) -> tuple[tf.Tensor, tf.Tensor, tf.Tensor, tf.Tensor, tf.Tensor, tf.Tensor]:
+        """Round-trip model error of spectral rows, per time bin.
+
+        Returns the fractional error r and the noise template σ_ref (the median σ, which
+        sets the error scale ``sqrt(A**2 + σ_ref**2)`` without the measurement σ) for
+        spectra, ``(n_wl, n_bins)``, and for bands read through `filters`
+        (``(n_filters, n_wl)``), ``(n_filters, n_bins)``, then the bin edges and centres.
+        A band's residual is the linear integral of the pixel residuals, so r keeps the
+        correlation between pixels under the filter.
+        """
         (
             phase,
             amp_true,
@@ -1941,8 +1952,8 @@ class TFPAEModel(ks.Model):
         num_time_bins = tf.cast(((time_max - time_min) // time_bin_width) + 2, tf.int32)
 
         # === Setup Masks ===
-        # Apply sn and spec masks
-        recon_mask = mask & sn_mask & spec_mask & wl_mask
+        # Apply sn and spec masks, spectral rows only
+        recon_mask = mask & sn_mask & spec_mask & wl_mask & (spectra_mask > 0)
 
         has_valid_data = tf.math.reduce_any(recon_mask, axis=-1)
 
@@ -1966,13 +1977,35 @@ class TFPAEModel(ks.Model):
         d_amp = tf.reshape(d_amp, [-1, wl_dim])
         recon_mask = tf.reshape(recon_mask, [-1, wl_dim])
 
-        error = tf.abs(amp_true - amp_pred)
         eps = ks.backend.epsilon()
 
-        weights = 1 / tf.math.maximum(d_amp, eps)
-        scale = tf.math.maximum(tf.sqrt(amp_pred * amp_pred + d_amp * d_amp), eps)
-        error /= scale
-        meas_error = d_amp / scale
+        if filters is None:
+            filters = np.zeros((0, wl_dim), dtype=np.float32)
+        filters = tf.convert_to_tensor(filters, dtype=tf.float32)
+        covered = filters > 0
+        # Band amplitude is `amplitude @ kernel.T`, as in `photometry`
+        weight = _trapz_weights(wavelength[0, 0][:, None])[:, 0] * filters
+        weight *= wavelength[0, 0]
+        kernel = tf.math.divide_no_nan(
+            weight, tf.reduce_sum(weight, axis=-1, keepdims=True)
+        )
+
+        def rms(resid, sig, scale, ok):
+            # Inverse-variance weighted rms excess fractional error, per column: the
+            # measurement noise is subtracted and noisy rows count for less
+            scale = tf.math.maximum(scale, eps)
+            err = tf.abs(resid) / scale
+            meas = sig / scale
+            w2 = tf.square(1 / tf.math.maximum(sig, eps))
+            num = tf.reduce_sum(
+                tf.where(ok, w2 * tf.math.maximum(err * err - meas * meas, 0), 0),
+                axis=0,
+            )
+            den = tf.math.maximum(
+                tf.reduce_sum(tf.where(ok, w2, 0), axis=0),
+                eps,
+            )
+            return tf.sqrt(num / den)
 
         bin_indices = tf.reshape(
             (
@@ -1986,40 +2019,69 @@ class TFPAEModel(ks.Model):
 
         unique_bins = tf.unique(bin_indices).y
 
-        binned_error = tf.TensorArray(
-            tf.float32, size=0, dynamic_size=True, clear_after_read=False
-        )
+        arrays = [
+            tf.TensorArray(tf.float32, size=0, dynamic_size=True, clear_after_read=False)
+            for _ in range(4)
+        ]
 
         for bin_id in tf.unstack(unique_bins):
             in_bin_idx = tf.where(bin_indices == bin_id)[:, 0]
-            bin_error = tf.gather(error, in_bin_idx)
-            bin_meas_error = tf.gather(meas_error, in_bin_idx)
-            bin_weights = tf.square(tf.gather(weights, in_bin_idx))
+            bin_true = tf.gather(amp_true, in_bin_idx)
+            bin_pred = tf.gather(amp_pred, in_bin_idx)
+            bin_sigma = tf.gather(d_amp, in_bin_idx)
             bin_mask = tf.gather(recon_mask, in_bin_idx)
 
-            # Compute std of masked values
-            numerator = tf.reduce_sum(
-                tf.where(
-                    bin_mask,
-                    bin_weights
-                    * tf.math.maximum(
-                        bin_error * bin_error - bin_meas_error * bin_meas_error, 0
-                    ),
-                    tf.zeros_like(bin_error),
-                ),
-                axis=0,
+            # Noise template: median σ of the valid pixels (0 where there are none)
+            sigma_ref = tf.constant(
+                np.ma.median(
+                    np.ma.masked_array(bin_sigma.numpy(), ~bin_mask.numpy()), axis=0
+                ).filled(0),
+                dtype=tf.float32,
             )
-            denominator = tf.math.maximum(
-                tf.reduce_sum(
-                    tf.where(bin_mask, bin_weights, tf.zeros_like(bin_error)),
-                    axis=0,
-                ),
-                eps,
+            scale = tf.sqrt(bin_pred * bin_pred + sigma_ref * sigma_ref)
+            r_spec = rms(bin_true - bin_pred, bin_sigma, scale, bin_mask)
+
+            # A band is usable on a row only if every pixel under its filter is valid
+            usable = tf.reduce_any(covered, axis=-1) & ~tf.reduce_any(
+                covered[None] & ~bin_mask[:, None, :], axis=-1
             )
-            var = numerator / denominator
-            rms_error = tf.sqrt(var)
-            binned_error = binned_error.write(bin_id, rms_error)
+            band_sigma = tf.sqrt(
+                tf.matmul(
+                    tf.square(tf.where(bin_mask, bin_sigma, 0)),
+                    tf.square(kernel),
+                    transpose_b=True,
+                )
+            )
+            sigma_ref_band = tf.sqrt(
+                tf.matmul(
+                    tf.square(sigma_ref)[None], tf.square(kernel), transpose_b=True
+                )
+            )
+            band_scale = tf.sqrt(
+                tf.square(tf.matmul(bin_pred, kernel, transpose_b=True))
+                + tf.square(sigma_ref_band)
+            )
+            r_band = rms(
+                tf.matmul(bin_true - bin_pred, kernel, transpose_b=True),
+                band_sigma,
+                band_scale,
+                usable,
+            )
+            arrays = [
+                array.write(bin_id, value)
+                for array, value in zip(
+                    arrays, (r_spec, sigma_ref, r_band, sigma_ref_band[0]), strict=True
+                )
+            ]
 
-        binned_error = tf.transpose(binned_error.stack())
-
-        return binned_error, time_bin_edges, time_bin_centers
+        r_spec, sigma_ref, r_band, sigma_ref_band = (
+            tf.transpose(array.stack()) for array in arrays
+        )
+        return (
+            r_spec,
+            sigma_ref,
+            r_band,
+            sigma_ref_band,
+            time_bin_edges,
+            time_bin_centers,
+        )

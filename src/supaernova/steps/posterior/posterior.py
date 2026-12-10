@@ -387,7 +387,20 @@ class Posterior(ModelStep[PosteriorConfig]):
 
         self.u_latent_bounds = {}
         self.recon_error = {}
+        self.sigma_ref = {}
+        self.recon_error_band = {}
+        self.sigma_ref_band = {}
         self.recon_error_centers = {}
+        # Reference throughput of each band, so its model error is read through the filter
+        filters = None
+        if self.train_data.throughput.shape[-1] > 1:
+            post_tp = self.train_data.throughput
+            filters = np.zeros((post_tp.shape[-1] - 1, post_tp.shape[-2]))
+            for f in range(len(filters)):
+                rows = post_tp[..., f].max(axis=-1) > 0
+                if rows.any():
+                    # Redshifted filters differ slightly between SNe: use the mean curve
+                    filters[f] = post_tp[..., f][rows].mean(axis=0)
         for subset in self.subsets:
             # --- ULatent Bounds ---
             nearest = 5
@@ -439,7 +452,7 @@ class Posterior(ModelStep[PosteriorConfig]):
             spec_mask = stage.spec_mask
             wl_mask = stage.wl_mask
 
-            recon_error, _, recon_error_centers = pae.model.recon_error(
+            errors = pae.model.recon_error(
                 (
                     phase,
                     amplitude,
@@ -457,10 +470,14 @@ class Posterior(ModelStep[PosteriorConfig]):
                 ),
                 pae.min_phase,
                 pae.max_phase,
+                filters,
             )
 
-            self.recon_error[subset] = recon_error
-            self.recon_error_centers[subset] = recon_error_centers
+            self.recon_error[subset] = errors[0]
+            self.sigma_ref[subset] = errors[1]
+            self.recon_error_band[subset] = errors[2]
+            self.sigma_ref_band[subset] = errors[3]
+            self.recon_error_centers[subset] = errors[5]
 
         # --- Stages ---
         i = 0

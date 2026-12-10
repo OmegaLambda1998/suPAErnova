@@ -20,7 +20,8 @@ from supaernova._tf import (
     tfp,
 )
 from supaernova.steps.pae.tf.photometry import (
-    photometry,
+    _safe_sqrt,
+    photometry_amp,
     photometry_amplitude_setup,
     photometry_sigma_setup,
 )
@@ -200,14 +201,19 @@ class TFPosteriorModel(ks.Model):
         self.log_path: str = f"{'best' if self.save_best else 'latest'}_logs/"
 
         self.recon_error = config.recon_error[self.subset]
+        self.sigma_ref_grid = config.sigma_ref[self.subset]
+        self.recon_error_band = config.recon_error_band[self.subset]
+        self.sigma_ref_band_grid = config.sigma_ref_band[self.subset]
         self.recon_error_centers = config.recon_error_centers[self.subset]
-        self.sigma_recon = tf.transpose(
-            tfp.math.interp_regular_1d_grid(
-                x=tf.transpose(self.data_time[..., 0]),
-                x_ref_min=self.recon_error_centers[0],
-                x_ref_max=self.recon_error_centers[-1],
-                y_ref=self.recon_error,
+        self.n_bands: int = self.data_throughput.shape[-1] - 1
+        if self.n_bands != self.recon_error_band.shape[0]:
+            err = (
+                f"Data has {self.n_bands} bands but the band model error has "
+                f"{self.recon_error_band.shape[0]}: bands would get no model error"
             )
+            raise ValueError(err)
+        self.sigma_recon, self.sigma_ref = self._model_error(
+            tf.cast(self.data_time[..., 0], tf.float32)
         )
 
         loss: Loss = self.options.loss_cls()
@@ -282,6 +288,44 @@ class TFPosteriorModel(ks.Model):
         self.r_hat: tf.Tensor
 
         self.set_seed()
+
+    def _model_error(self, time: tf.Tensor) -> tuple[tf.Tensor, tf.Tensor]:
+        """Fractional model error r and noise template σ_ref of every row's pixels.
+
+        A spectral row takes the per-pixel grids. A band row takes its filters' band-level
+        values at its effective-wavelength bin, so a band's model error is not integrated
+        per pixel (which would shrink it by about the square root of the pixels under
+        the filter).
+
+        Args:
+            time: ``(..., n_sn, n_spec)`` rescaled phase.
+
+        Returns:
+            ``(r, sigma_ref)``, each ``(..., n_sn, n_spec, n_wl)``.
+        """
+
+        def interp(grid: tf.Tensor) -> tf.Tensor:
+            return tf.transpose(
+                tfp.math.interp_regular_1d_grid(
+                    x=tf.transpose(time),
+                    x_ref_min=self.recon_error_centers[0],
+                    x_ref_max=self.recon_error_centers[-1],
+                    y_ref=grid,
+                )
+            )
+
+        r = interp(self.recon_error)
+        sigma_ref = interp(self.sigma_ref_grid)
+        if self.n_bands:
+            spec = tf.cast(self.data_spectra_mask, tf.float32)
+            ew = tf.cast(self.data_effective_wavelength[..., :-1], tf.float32)
+            r = spec * r + tf.einsum(
+                "...abf,abwf->...abw", interp(self.recon_error_band), ew
+            )
+            sigma_ref = spec * sigma_ref + tf.einsum(
+                "...abf,abwf->...abw", interp(self.sigma_ref_band_grid), ew
+            )
+        return r, sigma_ref
 
     @override
     def call(
@@ -443,59 +487,37 @@ class TFPosteriorModel(ks.Model):
             phase += delta_p
 
             # Measured average AE reconstruction error at current times
-            sigma_recon = tf.transpose(
-                tfp.math.interp_regular_1d_grid(
-                    x=tf.transpose(phase[..., 0]),
-                    x_ref_min=self.recon_error_centers[0],
-                    x_ref_max=self.recon_error_centers[-1],
-                    y_ref=self.recon_error,
-                )
-            )
+            sigma_recon, sigma_ref = self._model_error(phase[..., 0])
         else:
-            sigma_recon = self.sigma_recon
+            sigma_recon, sigma_ref = self.sigma_recon, self.sigma_ref
 
-        # `input_sigma` is -HUGE at masked pixels, and a photometric row is unmasked only at
-        # its band's effective-wavelength bin. `photometry` integrates the model error over
-        # the whole filter, so the sentinel must not reach the scale: it made every band's
-        # model sigma ~1e3 and the likelihood flat in every parameter.
-        scale_sigma = tf.where(posterior_mask, input_sigma, tf.zeros_like(input_sigma))
-        synth_scale = tf.math.maximum(
-            tf.sqrt(synth_amp * synth_amp + scale_sigma * scale_sigma), eps
-        )
-        # Model error, treated as independent per pixel and integrated through the
-        # filters like any other sigma. `input_sigma` must not go through
-        # `photometry`: photometric rows already hold their band uncertainty at the
-        # effective-wavelength bin, so it is added in quadrature afterwards.
+        # Spectral rows keep the decoder spectrum. A band row holds the filter integral
+        # at its effective-wavelength bin. Nothing filter-shaped is repeated per walker.
         if input_throughput.shape[-1] == 1:
-            # No filters, only the spectra channel. `photometry` zeroes its phot_mask for a
-            # single channel, so it returns exactly `spec_mask * amp` and
-            # `|spec_mask * sigma|`; its trapz, sigma reduction and the per-walker repeats of
-            # wavelength and throughput are multiplied by zero and discarded. Skipping them is
-            # ~22-40% faster per evaluation and uses ~25% less memory. Models with filters take
-            # the branch below, unchanged.
-            spectra_mask = tf.cast(input_spectra_mask, tf.float32)
-            synth_amp = spectra_mask * synth_amp
-            synth_sigma = spectra_mask * tf.abs(
-                tf.cast(synth_scale * sigma_recon, tf.float32)
-            )
+            # No filters, only the spectra channel: `photometry_amp` would return exactly
+            # `spec_mask * amp`, so skip it.
+            synth_amp = tf.cast(input_spectra_mask, tf.float32) * synth_amp
         else:
-            (
+            synth_amp = photometry_amp(
+                input_wavelength,
                 synth_amp,
-                synth_sigma,
-            ) = photometry(
-                tf.repeat(input_wavelength[None, ...], synth_amp.shape[0], axis=0),
-                synth_amp,
-                synth_scale * sigma_recon,
-                tf.repeat(input_throughput[None, ...], synth_amp.shape[0], axis=0),
-                tf.repeat(
-                    input_effective_wavelength[None, ...], synth_amp.shape[0], axis=0
-                ),
-                tf.repeat(input_spectra_mask[None, ...], synth_amp.shape[0], axis=0),
-                tf.repeat(input_phot_mask[None, ...], synth_amp.shape[0], axis=0),
+                input_throughput,
+                input_effective_wavelength,
+                tf.cast(input_spectra_mask, tf.float32),
+                tf.cast(input_phot_mask, tf.float32),
                 self.cached_amp,
-                self.cached_sigma,
             )
-        synth_sigma = tf.sqrt(tf.square(synth_sigma) + tf.square(input_sigma))
+        # Model error: a fractional error r times a noise-free scale. Because the scale
+        # does not contain the measurement σ, data, sims and bands share it. It adds in
+        # quadrature to the measurement σ, which is never integrated through a filter.
+        # `_safe_sqrt`: a band row is exactly 0 away from its bin, and XLA's sqrt gradient
+        # is NaN there
+        synth_scale = tf.math.maximum(
+            _safe_sqrt(synth_amp * synth_amp + sigma_ref * sigma_ref), eps
+        )
+        synth_sigma = tf.sqrt(
+            tf.square(sigma_recon * synth_scale) + tf.square(input_sigma)
+        )
 
         # Set missing values to 0 for all times
         synth_amp = tf.where(posterior_mask, synth_amp, tf.zeros_like(synth_amp))
@@ -671,6 +693,7 @@ class TFPosteriorModel(ks.Model):
             "spec_mask",
             "wl_mask",
             "sigma_recon",
+            "sigma_ref",
         )
         originals = {attr: getattr(self, attr) for attr in sn_attrs}
         original_cached_amp = self.cached_amp
@@ -794,6 +817,7 @@ class TFPosteriorModel(ks.Model):
                 "spec_mask",
                 "wl_mask",
                 "sigma_recon",
+                "sigma_ref",
             )
             originals = {attr: getattr(self, attr) for attr in spec_attrs}
             original_cached_amp = self.cached_amp

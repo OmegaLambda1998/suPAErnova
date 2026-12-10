@@ -488,8 +488,13 @@ class Sim(Step[SimConfig]):
 
         real_amp2 = np.square(real_data.amplitude.astype(np.float64))
         real_sigma2 = np.square(real_data.sigma.astype(np.float64))
+        # Spectral rows only: a band's σ is an integral over many pixels, so pooling it
+        # with pixel σ would bias the per-pixel noise fit low
         valid = (
-            data_mask.astype(bool) & np.isfinite(real_amp2) & np.isfinite(real_sigma2)
+            data_mask.astype(bool)
+            & np.asarray(real_data.spectra_mask, dtype=bool)
+            & np.isfinite(real_amp2)
+            & np.isfinite(real_sigma2)
         )
         row_has_any_data = np.any(valid, axis=-1)
         real_time0 = real_data.time[..., 0]

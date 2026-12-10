@@ -177,6 +177,57 @@ def photometry_sigma(
     return phot_sigma
 
 
+def photometry_amp(
+    wavelength: tf.Tensor,
+    amplitude: tf.Tensor,
+    throughput: tf.Tensor,
+    effective_wavelength: tf.Tensor,
+    spec_mask: tf.Tensor,
+    phot_mask: tf.Tensor,
+    cached_amp: tuple[tf.Tensor, tf.Tensor] | None = None,
+) -> tf.Tensor:
+    """The amplitude half of `photometry`, with the filter arrays left un-repeated.
+
+    Every filter-shaped input broadcasts against the leading (walker) axes of
+    `amplitude`, so callers need not repeat them once per walker. Values and gradients
+    are bit-identical to `photometry`'s amplitude.
+
+    Args:
+        wavelength: ``(n_sn, n_spec, n_wl)``.
+        amplitude: ``(..., n_sn, n_spec, n_wl)``, with any number of leading axes.
+        throughput: ``(n_sn, n_spec, n_wl, n_filters)``.
+        effective_wavelength: ``(n_sn, n_spec, n_wl, n_filters)``.
+        spec_mask: ``(n_sn, n_spec, 1)``. 1 on spectral rows.
+        phot_mask: ``(n_sn, n_spec, 1)``. 1 on photometric rows.
+        cached_amp: Optional cached `(denom, mask)` from `photometry_amplitude_setup`.
+
+    Returns:
+        The amplitude, ``(..., n_sn, n_spec, n_wl)``.
+    """
+    wavelength = tf.cast(tf.convert_to_tensor(wavelength), dtype=tf.float32)
+    amplitude = tf.cast(tf.convert_to_tensor(amplitude), dtype=tf.float32)
+    throughput = tf.cast(tf.convert_to_tensor(throughput), dtype=tf.float32)
+    effective_wavelength = tf.cast(
+        tf.convert_to_tensor(effective_wavelength), dtype=tf.float32
+    )
+    blank_mask = tf.zeros_like(throughput)[..., :1, :-1]
+    spec_mask = tf.cast(tf.convert_to_tensor(spec_mask), dtype=tf.float32)[..., None]
+    phot_mask = tf.cast(tf.convert_to_tensor(phot_mask), dtype=tf.float32)[..., None]
+    spec_mask = tf.concat((blank_mask, spec_mask), axis=-1)
+    phot_mask = tf.repeat(phot_mask, throughput.shape[-1] - 1, axis=-1)
+    phot_mask = tf.concat((phot_mask, blank_mask[..., :1]), axis=-1)
+    wavelength = tf.repeat(wavelength[..., None], throughput.shape[-1], axis=-1)
+    return photometry_amplitude(
+        wavelength,
+        amplitude[..., None],
+        throughput,
+        effective_wavelength,
+        spec_mask,
+        phot_mask,
+        cached_amp,
+    )
+
+
 def photometry(
     wavelength: tf.Tensor,
     amplitude: tf.Tensor,
