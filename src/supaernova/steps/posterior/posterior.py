@@ -10,6 +10,7 @@ import pandas as pd
 from supaernova.analysis import Plotter
 from supaernova.analysis.dispersion import DispersionPlotter
 from supaernova.analysis.distribution import DistributionPlotter
+from supaernova.analysis.masks import sn_masks
 from supaernova.analysis.spectra import SpectraPlotter
 from supaernova.configs.callbacks import callback
 from supaernova.configs.steps.data import DataStepResult, SNPAEData
@@ -1014,6 +1015,38 @@ class Posterior(ModelStep[PosteriorConfig]):
             )
         return data, model, hmcs
 
+    def _selection(
+        self, o: Any, model: Any, results: Any
+    ) -> "npt.NDArray[np.bool_] | None":
+        """Per-SN keep mask (model order) of the shared selection, if `o.select`.
+
+        The same sample as the dispersion plot's combined mask (`analysis/masks.py`).
+        """
+        if not o.select:
+            return None
+        if model is None or results is None:
+            self.log.warning(f"{o.name}: `select` needs the model and results, ignoring")
+            return None
+        twins = None
+        if o.twins is not None:
+            twins = pd.read_csv(self.data_dir / o.twins, comment="#")
+        masks = sn_masks(model, results, twins)
+        keep = np.zeros_like(masks.combined)
+        keep[masks.order] = masks.combined
+        return keep
+
+    def _select_mask(
+        self,
+        o: Any,
+        model: Any,
+        results: Any,
+        input_mask: "npt.NDArray[np.bool_]",
+    ) -> "npt.NDArray[np.bool_]":
+        keep = self._selection(o, model, results)
+        if keep is None:
+            return input_mask
+        return input_mask & keep[:, None, None]
+
     def _plot_comparison(
         self,
         subset: str,
@@ -1071,7 +1104,7 @@ class Posterior(ModelStep[PosteriorConfig]):
                 ) = SpectraPlotter.prep(
                     data,
                     o,
-                    mask=input_mask,
+                    mask=self._select_mask(o, model, results, input_mask),
                     sn_mask=input_sn_mask,
                     spec_mask=input_spec_mask,
                     wl_mask=input_wl_mask,
@@ -1514,7 +1547,7 @@ class Posterior(ModelStep[PosteriorConfig]):
                 ) = SpectraPlotter.prep(
                     data,
                     o,
-                    mask=input_mask,
+                    mask=self._select_mask(o, model, results, input_mask),
                     sn_mask=input_sn_mask,
                     spec_mask=input_spec_mask,
                     wl_mask=input_wl_mask,
@@ -1977,7 +2010,7 @@ class Posterior(ModelStep[PosteriorConfig]):
                 ) = SpectraPlotter.prep(
                     data,
                     o,
-                    mask=input_mask,
+                    mask=self._select_mask(o, model, results, input_mask),
                     sn_mask=input_sn_mask,
                     spec_mask=input_spec_mask,
                     wl_mask=input_wl_mask,
@@ -2176,6 +2209,8 @@ class Posterior(ModelStep[PosteriorConfig]):
         map_labels,
         *,
         is_init: bool,
+        model: Any = None,
+        results: Any = None,
     ) -> None:
         analysis = None
         if is_init:
@@ -2207,6 +2242,7 @@ class Posterior(ModelStep[PosteriorConfig]):
 
                 chain_data = {}
                 samples = map_results
+                keep = np.ones(samples.shape[0], dtype=bool)
 
                 if o.masked:
                     (
@@ -2236,7 +2272,12 @@ class Posterior(ModelStep[PosteriorConfig]):
                     # Will mask out any SN with *no* unmasked spectra
                     mask_sn = np.any(mask_spec, axis=-1)
 
-                    samples = samples[mask_sn, ...]
+                    keep &= mask_sn
+
+                select = self._selection(o, model, results)
+                if select is not None:
+                    keep &= select
+                samples = samples[keep, ...]
 
                 self.log.debug(f"Plotting {o.name}")
 
@@ -2266,6 +2307,7 @@ class Posterior(ModelStep[PosteriorConfig]):
         input_spec_mask: "npt.NDArray[np.bool_]",
         input_wl_mask: "npt.NDArray[np.bool_]",
         hmc_labels,
+        model: Any = None,
     ) -> None:
         if self.analysis.plot_hmc is not None:
             if not isinstance(self.analysis.plot_hmc, list):
@@ -2346,6 +2388,12 @@ class Posterior(ModelStep[PosteriorConfig]):
                     # Will mask out any SN with *no* unmasked spectra
                     mask_sn = np.any(mask_spec, axis=-1)
                     sn_mask &= mask_sn
+
+                select = self._selection(o, model, results)
+                if select is not None:
+                    sn_mask &= select
+                    if not np.any(sn_mask):
+                        continue
 
                 samples = samples[..., sn_mask, :]
                 log_prob = log_prob[..., sn_mask]
@@ -2584,6 +2632,8 @@ class Posterior(ModelStep[PosteriorConfig]):
                         map_init_results,
                         labels,
                         is_init=True,
+                        model=model,
+                        results=results,
                     )
                 except Exception as e:
                     self.log.warning(e)
@@ -2600,6 +2650,8 @@ class Posterior(ModelStep[PosteriorConfig]):
                         map_best_results,
                         labels,
                         is_init=False,
+                        model=model,
+                        results=results,
                     )
                 except Exception as e:
                     self.log.warning(e)
@@ -2615,6 +2667,7 @@ class Posterior(ModelStep[PosteriorConfig]):
                         input_spec_mask.copy(),
                         input_wl_mask.copy(),
                         labels,
+                        model=model,
                     )
                 except Exception as e:
                     self.log.warning(e)
@@ -3037,6 +3090,10 @@ class PosteriorStep(Model[PosteriorStepConfig, Posterior]):
                     mask_sn = np.any(mask_spec, axis=-1)
                     sn_mask &= mask_sn
 
+                if o.select:
+                    self.log.warning(
+                        f"{o.name}: `select` is not applied to the cross-variant hmc plot"
+                    )
                 samples = samples[..., sn_mask, :]
                 log_prob = log_prob[..., sn_mask]
 

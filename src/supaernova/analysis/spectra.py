@@ -28,6 +28,13 @@ class SpectraPlot(AbstractPlot):
         | None
     ) = None
     stack: bool = False
+    # Restrict to the dispersion plot's SN sample (`analysis/masks.py`): SNe with data,
+    # finite ΔM inside the ΔM support, and (with `twins`) Boone+21 mask_twins & mask_salt.
+    # Applied by the posterior comparison, comparison_spectra, comparison_array, map and
+    # (per-subset) hmc plots; give a selected plot its own `name`.
+    select: bool = False
+    # Boone+21 table (e.g. twins/boone21_sn.csv) relative to the data dir, for `select`
+    twins: str | None = None
 
 
 class ComparisonPlot(SpectraPlot):

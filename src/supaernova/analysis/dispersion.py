@@ -13,6 +13,7 @@ from supaernova.utils import (
 )
 
 from .spectra import SpectraPlot, SpectraPlotter
+from .masks import DEFAULT_OPTIONS, compute_sn_masks
 from .analysis import Plotter, scale_lightness
 
 if TYPE_CHECKING:
@@ -29,9 +30,8 @@ if TYPE_CHECKING:
 class DispersionPlot(SpectraPlot):
     subset: Literal["train", "test", "all"]
     legacy: tuple[Path, ...] | None = None
-    # Twins catalogue (e.g. twins/boone21_sn.csv) relative to the data dir; needs
-    # snf_name, mask_twins, mask_salt, hr_rbtl_twins, hr_rbtl_err, hr_pec_vel_err
-    twins: str | None = None
+    # `twins` (from SpectraPlot) needs snf_name, mask_twins, mask_salt, hr_rbtl_twins,
+    # hr_rbtl_err, hr_pec_vel_err
     reduce: Literal["mean", "median", "max_central"] = "max_central"
 
 
@@ -506,97 +506,28 @@ class DispersionPlotter(Plotter):
             + pae_magshift_error * pae_magshift_error
         )
 
-        # === SNPAE Mask ===
-        snpae_mask = np.isfinite(pae_weighted_amplitudes)
-
-        # === UMask ===
-        max_us = pae_us[0]
-        u_mask = np.all(
-            (max_us > model.u_latent_bounds[0]) & (max_us < model.u_latent_bounds[-1]),
-            axis=-1,
+        # === Masks ===
+        # Shared with the analysis notebooks: edit `masks.py` (`DEFAULT_OPTIONS`), not here
+        masks = compute_sn_masks(
+            model,
+            hmcs[0].hmc,
+            input_mask=input_mask,
+            order=pae_order,
+            names=pae_names,
+            redshift=pae_redshift,
+            amplitude_finite=np.isfinite(pae_weighted_amplitudes),
+            twins=twins,
         )
-        # snpae_mask &= u_mask
-
-        # === Peak Mask ===
-        max_delta_p = hmcs[0].hmc.delta_p[
-            np.argmin(
-                np.abs(
-                    hmcs[0].hmc.log_prob
-                    - np.max(hmcs[0].hmc.log_prob, axis=0)[None, ...]
-                ),
-                axis=0,
-            ),
-            np.arange(hmcs[0].hmc.delta_p.shape[-1]),
-        ]
-        phase = (
-            model.data.phase
-            + (max_delta_p * (model.max_phase - model.min_phase))[:, None, None]
-        )
-        pae_peak_phase = phase[
-            np.arange(model.data.mask.shape[0]),
-            np.argmin(np.abs(phase)[..., 0], axis=-1),
-            0,
-        ][pae_order]
-        peak_mask = np.abs(pae_peak_phase) < 5
-        # snpae_mask &= peak_mask
-
-        # === ΔM Support Mask ===
-        # Mask SNe whose max-central posterior ΔM exceeds the largest |ΔM| the PAE encoder
-        # produced on its training SNe (`model.delta_m_support`): these are SNe the
-        # posterior has routed brightness into the (unconstrained) grey ΔM, rather than
-        # into ΔAv/z, leaving the range the decoder was trained on.
-        max_central_delta_m = hmcs[0].hmc.delta_m[
-            np.argmin(
-                np.abs(
-                    hmcs[0].hmc.log_prob
-                    - np.max(hmcs[0].hmc.log_prob, axis=0)[None, ...]
-                ),
-                axis=0,
-            ),
-            np.arange(hmcs[0].hmc.delta_m.shape[-1]),
-        ][pae_order]
-        delta_m_support_mask = np.ones_like(snpae_mask, dtype=bool)
-        if model.delta_m_support is not None:
-            with np.errstate(invalid="ignore"):
-                delta_m_support_mask = ~(
-                    np.abs(max_central_delta_m) > model.delta_m_support
-                )
-            flagged = ~delta_m_support_mask & np.isfinite(max_central_delta_m)
+        snpae_mask = masks.snpae
+        pae_twins_mask = masks.twins
+        pae_salt_mask = masks.salt
+        if DEFAULT_OPTIONS.delta_m_support and model.delta_m_support is not None:
             print(
                 f"ΔM support: |ΔM| > {model.delta_m_support:.3f} (train encoder max) "
-                f"masks {np.count_nonzero(flagged)} SNe"
+                f"masks {len(masks.delta_m_flagged)} SNe"
             )
-            print("ΔM support names", pae_names[flagged])
-        snpae_mask = snpae_mask & delta_m_support_mask
-
-        # === RHat Mask ===
-        unmasked_r_hat = hmcs[0].hmc.r_hat[pae_order, ...]
-        r_hat_mask = (
-            np.isfinite(unmasked_r_hat) & model.sn_mask[pae_order][..., 0, 0][:, None]
-        )
-        pae_r_hat = np.where(r_hat_mask, unmasked_r_hat, np.zeros_like(unmasked_r_hat))
-        flat_r_hat = pae_r_hat.ravel()
-        median_r_hat = np.median(flat_r_hat)
-        mad_r_hat = np.median(np.abs(flat_r_hat - median_r_hat))
-        nmad_r_hat = 0.6745 * (pae_r_hat - median_r_hat) / mad_r_hat
-        r_hat = np.max(nmad_r_hat, axis=-1)
-        r_hat_mask = r_hat < np.quantile(r_hat[snpae_mask], 0.75) + 1.5 * (
-            np.quantile(r_hat[snpae_mask], 0.75) - np.quantile(r_hat[snpae_mask], 0.25)
-        )
-        # snpae_mask &= r_hat_mask
-
-        pae_twins_mask = np.ones_like(pae_mask, dtype=bool)
-        pae_salt_mask = np.ones_like(pae_mask, dtype=bool)
+            print("ΔM support names", masks.delta_m_flagged)
         if twins is not None:
-            pae_twins_mask = np.zeros_like(pae_mask, dtype=bool)
-            pae_salt_mask = np.zeros_like(pae_mask, dtype=bool)
-            twins_names = twins.snf_name
-            pae_intersection = set(pae_names) & set(twins_names)
-            for name in pae_intersection:
-                ind = np.argwhere(pae_names == name)[0]
-                df = twins[twins.snf_name == name]
-                pae_twins_mask[ind] = df.mask_twins.astype(bool)
-                pae_salt_mask[ind] = df.mask_salt.astype(bool)
             print(
                 "SNPAE",
                 pae_names[np.logical_not(pae_twins_mask & snpae_mask) & snpae_mask],
@@ -773,9 +704,7 @@ class DispersionPlotter(Plotter):
         snpae_plot_mask = snpae_mask
         twins_plot_mask = pae_twins_mask
         salt_plot_mask = pae_salt_mask
-        combined_plot_mask = pae_mask & snpae_mask & pae_twins_mask & pae_salt_mask
-        if np.count_nonzero(combined_plot_mask) == 0:
-            combined_plot_mask = pae_mask & snpae_mask
+        combined_plot_mask = masks.combined
 
         residual_max = np.log10(np.max(np.abs(pae_y[combined_plot_mask])))
         residual_scale_min = np.floor(residual_max)
