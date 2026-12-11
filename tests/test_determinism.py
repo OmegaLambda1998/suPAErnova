@@ -20,28 +20,32 @@ pytestmark = pytest.mark.fingerprint
 
 
 def _same(a, b):
+    """`a` may be the memoised value the golden test also uses; `b` is always a fresh run."""
     comp = golden.compare("determinism", golden.flatten(a), golden.flatten(b))
     assert comp.ok, comp.report()
 
 
-def test_pae_evaluation_is_deterministic(pipeline):
+def test_pae_evaluation_is_deterministic(pipeline, fingerprint):
     pipeline.run.pae_step.results["PAE"]
     step = pipeline.run.pae_step.variants["PAE"]
-    _same(pae_fingerprint(step), pae_fingerprint(step))
+    run = lambda: pae_fingerprint(step)  # noqa: E731
+    _same(fingerprint("pae", run), run())
 
 
-def test_nflow_evaluation_is_deterministic(pipeline):
+def test_nflow_evaluation_is_deterministic(pipeline, fingerprint):
     results = pipeline.run.nflow_step.results["NFlow"]
     step = pipeline.run.nflow_step.variants["NFlow"]
-    _same(nflow_fingerprint(step, results), nflow_fingerprint(step, results))
+    run = lambda: nflow_fingerprint(step, results)  # noqa: E731
+    _same(fingerprint("nflow", run), run())
 
 
 @pytest.mark.parametrize("name", ["PhotPosterior", "OnlyPhotSimPosterior"])
-def test_photometric_posterior_evaluation_is_deterministic(pipeline, name):
+def test_photometric_posterior_evaluation_is_deterministic(pipeline, fingerprint, name):
     """The photometric likelihood (and its no-spectra fallback) at fixed positions."""
     results = pipeline.run.posterior_step.results[name]
     step = pipeline.run.posterior_step.variants[name]
-    _same(posterior_fingerprint(step, results), posterior_fingerprint(step, results))
+    run = lambda: posterior_fingerprint(step, results)  # noqa: E731
+    _same(fingerprint(("posterior", name), run), run())
 
 
 def test_goldens_have_no_nan_only_targets(goldens_dir):

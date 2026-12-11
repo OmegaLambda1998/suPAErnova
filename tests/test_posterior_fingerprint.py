@@ -19,7 +19,12 @@ VARIANTS = {
 
 
 @pytest.mark.parametrize("name", VARIANTS)
-def test_posterior_fingerprint(pipeline, check_golden, name):
+def test_posterior_fingerprint(pipeline, check_golden, fingerprint, name):
     results = pipeline.run.posterior_step.results[name]
     step = pipeline.run.posterior_step.variants[name]
-    check_golden(VARIANTS[name], posterior_fingerprint(step, results))
+    check_golden(
+        VARIANTS[name],
+        fingerprint(
+            ("posterior", name), lambda: posterior_fingerprint(step, results)
+        ),
+    )

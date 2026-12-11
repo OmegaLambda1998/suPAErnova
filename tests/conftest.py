@@ -52,12 +52,15 @@ class Pipeline:
     out: Path  # step outputs
 
 
-def _run(root: Path, steps: dict[str, Any]) -> Pipeline:
+def _run(root: Path, steps: dict[str, Any], *, cache: Any = None) -> Pipeline:
     from supaernova.supaernova import prepare_config
+    from supaernova.testing.plugin import run_pipeline
 
     out = root / "out"
-    run = prepare_config(steps, base_path=root, out_path=out, force=True)
-    run.run()
+    # force: fresh runs recompute everything; a cache hit loads what is there
+    hit = cache is not None and cache.hit
+    run = prepare_config(steps, base_path=root, out_path=out, force=not hit)
+    run_pipeline(run, cache)
     return Pipeline(run=run, root=root, out=out)
 
 
@@ -70,11 +73,24 @@ def data_only(tmp_path_factory: pytest.TempPathFactory) -> Pipeline:
 
 
 @pytest.fixture(scope="session")
-def pipeline(tmp_path_factory: pytest.TempPathFactory) -> Pipeline:
-    """Data -> PAE -> NFlow -> Sim -> Posterior on the synthetic raw inputs, run once."""
-    root = tmp_path_factory.mktemp("synthetic")
+def pipeline(
+    tmp_path_factory: pytest.TempPathFactory, request: pytest.FixtureRequest
+) -> Pipeline:
+    """Data -> PAE -> NFlow -> Sim -> Posterior on the synthetic raw inputs, run once.
+
+    With ``--pipeline-cache`` the outputs persist between sessions (see ``PipelineCache``).
+    """
+    from supaernova.testing.plugin import pipeline_cache
+
+    cache = pipeline_cache(
+        request.config,
+        "synthetic",
+        files=[Path(__file__).parent / "synthetic.py"],
+        text=json.dumps([os.environ.get("SUPAERNOVA_TEST_OPTS", ""), _sigma_scale()]),
+    )
+    root = cache.path if cache else tmp_path_factory.mktemp("synthetic")
     synthetic.write_raw_inputs(root, sigma_scale=_sigma_scale())
-    return _run(
+    result = _run(
         root,
         {
             **synthetic.data_config(root, **_opts("data")),
@@ -83,4 +99,6 @@ def pipeline(tmp_path_factory: pytest.TempPathFactory) -> Pipeline:
             **synthetic.sim_config(**_opts("sim")),
             **synthetic.posterior_config(**_opts("posterior")),
         },
+        cache=cache,
     )
+    return result
