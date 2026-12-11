@@ -2902,15 +2902,24 @@ class PosteriorStep(Model[PosteriorStepConfig, Posterior]):
     @override
     @callback
     def analyse(self, *args: "Any", **kwargs: "Any") -> None:
+        # Cached analyses skip `_analyse`, so start from the saved stats rather than
+        # overwriting them with an empty dict
+        r_hat_path = self.paths.plots / "r_hat.json"
         self.r_hat = {}
+        if r_hat_path.exists():
+            try:
+                with r_hat_path.open() as io:
+                    self.r_hat = json.load(io)
+            except json.JSONDecodeError:
+                self.r_hat = {}
         self.plot_labels = {}
         self.plot_chain_data = {}
         self.plot_weights = {}
         self.plot_opts = {}
         super().analyse(*args, **kwargs)
-        r_hat_path = self.paths.plots / "r_hat.json"
-        with r_hat_path.open("w") as io:
-            json.dump(self.r_hat, io)
+        if self.r_hat:
+            with r_hat_path.open("w") as io:
+                json.dump(self.r_hat, io)
         if len(self.variants) > 1 and (
             not all(variant.analysis.skip for variant in self.variants.values())
         ):
