@@ -200,10 +200,10 @@ class PosteriorConfig(BackendConfig):
     n_delta_m_chains: int
     n_delta_av_chains: int
     # - HMC -
-    # XLA (AND-ed with the global `JIT_COMPILE`; same maths, both off by default; the NUTS log-prob follows the global
-    # flag only): `jit_map` compiles the MAP value+gradient, `jit_hmc` the whole HMC sampling chunk.
-    jit_map: bool = False
-    jit_hmc: bool = False
+    # XLA (AND-ed with the global `JIT_COMPILE`; same maths, so results move at rounding level; the NUTS log-prob
+    # follows the global flag only): `jit_map` compiles the MAP value+gradient, `jit_hmc` the whole HMC sampling chunk.
+    jit_map: bool = True
+    jit_hmc: bool = True
     n_leapfrog_adaption: PositiveInt
     # Max tree depth of the second (post covariance-whitening) adaption window;
     # None -> same as `n_leapfrog_adaption`.
