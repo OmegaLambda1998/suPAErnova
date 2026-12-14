@@ -190,6 +190,8 @@ class PAEConfig(BackendConfig):
     # --- Optional ---
     analysis: PAEStepAnalysis | None = None
     debug: bool = False
+    # Compile the training step with XLA (AND-ed with the global `JIT_COMPILE`). Same maths; off by default.
+    jit_compile: bool = False
     profile: bool = True
     kfold: int = 0
     encode_dims: tuple[PositiveInt, ...] = (256, 128)

@@ -24,6 +24,23 @@ if TYPE_CHECKING:
 NFLOWMODELSTEP: "NFlow"
 
 
+class GatherPermute(tfb.Permute):
+    """`tfb.Permute` whose inverse is a gather with a precomputed index.
+
+    `Permute.inverse` evaluates `tf.math.invert_permutation`, which XLA-GPU compiles wrongly (it is exact on CPU).
+    This is bit-identical in both directions and compiles correctly; it stays a `tfb.Permute`, so `isinstance` checks (`z_to_u_steps`) still hold. It has no variables, so checkpoints are unchanged.
+    """
+
+    def __init__(self, permutation, axis=-1, name="GatherPermute"):
+        super().__init__(permutation=permutation, axis=axis, name=name)
+        self._inverse_index = tf.constant(
+            np.argsort(tf.get_static_value(permutation)), dtype=tf.int32
+        )
+
+    def _inverse(self, y):
+        return tf.gather(y, self._inverse_index, axis=self.axis)
+
+
 def build_flow_bijectors(
     n_flow_latents: int,
     n_layers: int,
@@ -85,13 +102,13 @@ def build_flow_bijectors(
         if n > 0:
             # First permute input dimensions
             bijectors.append(
-                tfb.Permute(
+                GatherPermute(
                     permutation=permute,
                     name=f"NFlowPermute_{n}",
                 )
             )
             permuters.append(
-                tfb.Permute(
+                GatherPermute(
                     permutation=permute,
                     name=f"NFlowPermute_{n}",
                 )
@@ -141,38 +158,6 @@ def build_flow_bijectors(
         tfb.Chain(bijectors, name="NFlowChain"),
         tfb.Chain(permuters, name="NFlowPermute"),
     )
-
-
-def permutation_gather_index(permute: "tfb.Chain", n: int) -> "tf.Tensor | None":
-    """One gather index equal to ``permute.inverse``, or ``None`` if that is not possible.
-
-    ``Permute.inverse`` evaluates ``tf.math.invert_permutation``, which XLA compiles wrongly on GPU
-    (it is exact on CPU), and the chain of
-    identical permutations is a single fixed permutation anyway: ``permute.inverse(u)`` equals
-    ``tf.gather(u, index, axis=-1)`` exactly, with one op in place of two per link.
-
-    Returns ``None``, so that the caller keeps using the chain itself, if a link is not a ``Permute``
-    over the last axis with a static permutation, or (when running eagerly) if the gather disagrees
-    with the chain on a probe tensor.
-    """
-    index = np.arange(n)
-    for bijector in permute.bijectors:  # `Chain.inverse` applies `bijectors[0]` first
-        if not isinstance(bijector, tfb.Permute) or bijector.axis != -1:
-            return None
-        permutation = tf.get_static_value(bijector.permutation)
-        if permutation is None or sorted(permutation.tolist()) != list(range(n)):
-            return None
-        index = index[np.argsort(permutation)]
-    gather_index = tf.constant(index, dtype=tf.int32)
-    if tf.executing_eagerly():
-        probe = tf.random.stateless_normal([3, n], seed=[1, 2])
-        if not bool(
-            tf.reduce_all(
-                permute.inverse(probe) == tf.gather(probe, gather_index, axis=-1)
-            )
-        ):
-            return None
-    return gather_index
 
 
 @ks.utils.register_keras_serializable("SuPAErnova")
@@ -329,7 +314,6 @@ class TFNFlowModel(ks.Model):
 
         # --- Layers ---
         self.permute: tfb.Chain
-        self.permute_index: tf.Tensor | None = None
         self.flow: tfd.TransformedDistribution
 
         self._get_latents()
@@ -353,7 +337,6 @@ class TFNFlowModel(ks.Model):
             std=std,
         )
         self.permute = permute
-        self.permute_index = permutation_gather_index(permute, self.n_flow_latents)
 
         gaussian = tfd.MultivariateNormalDiag(
             loc=tf.zeros(self.n_flow_latents),
@@ -380,12 +363,12 @@ class TFNFlowModel(ks.Model):
         )
 
         # === Unpack Inputs ===
-        mask = inputs[-1]
-
-        latents = inputs[0]
-        latents = tf.boolean_mask(latents, mask)
-        phys_latents = inputs[1]
-        phys_latents = tf.boolean_mask(phys_latents, mask)
+        # `(latents, phys_latents)` is already restricted to the valid rows (`_train_chunked` masks once, outside the
+        # compiled loop: the mask is fixed, and `boolean_mask` is a dynamic shape); `(…, mask)` is masked here
+        latents, phys_latents = inputs[0], inputs[1]
+        if len(inputs) > 2:
+            latents = tf.boolean_mask(latents, inputs[-1])
+            phys_latents = tf.boolean_mask(phys_latents, inputs[-1])
 
         if training:
             latents_std = tf.math.reduce_std(latents, axis=0)
@@ -418,11 +401,7 @@ class TFNFlowModel(ks.Model):
     def u_to_z(self, inputs: tf.Tensor, *, permute: bool = False) -> tf.Tensor:
         # If permute is True, then the incoming u_latents need to be permuted correctly
         if permute:
-            inputs = (
-                self.permute.inverse(inputs)
-                if self.permute_index is None
-                else tf.gather(inputs, self.permute_index, axis=-1)
-            )
+            inputs = self.permute.inverse(inputs)
         return self.flow.bijector.forward(inputs)
 
     def z_to_u(self, inputs: tf.Tensor, *, permute: bool = False) -> tf.Tensor:
@@ -466,14 +445,20 @@ class TFNFlowModel(ks.Model):
         if isinstance(patience, float):
             patience = int(self.epochs * patience)
 
-        train_data = (self.train_latents, self.train_cov_latents, self.train_mask[:, 0])
-        val_data = (self.val_latents, self.val_cov_latents, self.val_mask[:, 0])
         train_true = self.train_mask[:, 0]
         val_true = self.val_mask[:, 0]
+        train_data = (
+            tf.boolean_mask(self.train_latents, train_true),
+            tf.boolean_mask(self.train_cov_latents, train_true),
+        )
+        val_data = (
+            tf.boolean_mask(self.val_latents, val_true),
+            tf.boolean_mask(self.val_cov_latents, val_true),
+        )
         variables = self.trainable_variables
         self.optimizer.build(variables)
 
-        @tf.function(jit_compile=JIT_COMPILE)
+        @tf.function(jit_compile=self.options.jit_compile and JIT_COMPILE)
         def run(n: tf.Tensor) -> tf.Tensor:
             loss = tf.constant(0.0)
             for _ in tf.range(n):
@@ -673,7 +658,7 @@ class TFNFlowModel(ks.Model):
                 optimizer=optimiser,
                 loss=loss,
                 run_eagerly=self.debug,
-                jit_compile=JIT_COMPILE,
+                jit_compile=self.options.jit_compile and JIT_COMPILE,
             )
 
             self.built = True

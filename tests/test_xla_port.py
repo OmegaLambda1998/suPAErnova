@@ -2,8 +2,8 @@
 
 Each is a bit-identical (or exactly characterised) replacement for something XLA gets wrong or runs badly on a GPU:
 
-- the NFlow permutation chain: ``tfb.Permute.inverse`` uses ``tf.math.invert_permutation``, which XLA-GPU compiles
-  wrongly, so ``u_to_z`` gathers with one precomputed index instead;
+- the NFlow permutations: ``tfb.Permute.inverse`` uses ``tf.math.invert_permutation``, which XLA-GPU compiles
+  wrongly, so the flow uses ``GatherPermute`` (a gather with a precomputed inverse index) instead;
 - ``photometry``: ``tfp.math.trapz`` (``tf.gather``, whose gradient is a scatter-add: ~8x slower than eager under XLA on a
   GPU) is written with slices, and ``sqrt`` of an exactly-zero argument gets a gradient of 0 (XLA gives 0 * inf = NaN).
 
@@ -14,7 +14,7 @@ replacements are the same function and that the gradient is finite and matches e
 import numpy as np
 import pytest
 from supaernova._tf import tf, tfp
-from supaernova.steps.nflow.tf.tf import build_flow_bijectors, permutation_gather_index
+from supaernova.steps.nflow.tf.tf import GatherPermute, build_flow_bijectors
 from supaernova.steps.pae.tf.photometry import (
     _safe_sqrt,
     _trapz,
@@ -28,29 +28,26 @@ tfb = tfp.bijectors
 
 
 @pytest.mark.parametrize("n_latents", [3, 6, 10])
-@pytest.mark.parametrize("n_layers", [1, 2, 3, 12])
-@pytest.mark.parametrize("physical", [True, False])
-def test_permutation_gather_index_matches_chain(n_latents, n_layers, physical):
-    _, permute = build_flow_bijectors(
-        n_latents,
-        n_layers,
-        4,
-        tf.nn.relu,
-        physical_latents=physical,
-        mean=tf.zeros(n_latents),
-        std=tf.ones(n_latents),
-    )
-    index = permutation_gather_index(permute, n_latents)
-    assert index is not None
+@pytest.mark.parametrize("shift", [1, 2])
+def test_gather_permute_is_permute_exactly(n_latents, shift):
+    permutation = tf.roll(tf.range(n_latents), shift=shift, axis=0)
     probe = tf.random.stateless_normal([7, n_latents], seed=[3, 4])
-    np.testing.assert_array_equal(
-        permute.inverse(probe).numpy(), tf.gather(probe, index, axis=-1).numpy()
+    ours, theirs = GatherPermute(permutation), tfb.Permute(permutation)
+    assert isinstance(ours, tfb.Permute)
+    np.testing.assert_array_equal(ours.forward(probe).numpy(), theirs.forward(probe).numpy())
+    np.testing.assert_array_equal(ours.inverse(probe).numpy(), theirs.inverse(probe).numpy())
+    compiled = tf.function(ours.inverse, jit_compile=True)
+    np.testing.assert_array_equal(compiled(probe).numpy(), theirs.inverse(probe).numpy())
+
+
+@pytest.mark.parametrize("n_layers", [1, 3, 12])
+def test_flow_chain_uses_gather_permutes(n_layers):
+    flow, permute = build_flow_bijectors(
+        4, n_layers, 4, tf.nn.relu, mean=tf.zeros(4), std=tf.ones(4)
     )
-
-
-def test_permutation_gather_index_declines_foreign_chain():
-    """A chain that is not made of `Permute` links must keep using the chain itself."""
-    assert permutation_gather_index(tfb.Chain([tfb.Scale(2.0)]), 4) is None
+    kinds = [b for b in flow.bijectors if isinstance(b, tfb.Permute)]
+    assert len(kinds) == n_layers - 1
+    assert all(isinstance(b, GatherPermute) for b in kinds + list(permute.bijectors))
 
 
 # --- photometry: trapezoid and sqrt ------------------------------------------------------------------

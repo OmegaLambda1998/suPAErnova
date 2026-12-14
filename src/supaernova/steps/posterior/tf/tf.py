@@ -1313,8 +1313,11 @@ class TFPosteriorModel(ks.Model):
             self.save_checkpoint(savepath, save_map=True, save_hmc=True)
         clear_session()
 
-    @tf.function(jit_compile=JIT_COMPILE)
+    @tf.function(jit_compile=False)
     def vals_and_grads(self, position: tf.Tensor) -> tf.Tensor:
+        return self._map_loss(position)
+
+    def _map_loss(self, position: tf.Tensor) -> tf.Tensor:
         input_position = self.map.get_position(position)
         log_prob = self(
             input_position,
@@ -1335,13 +1338,25 @@ class TFPosteriorModel(ks.Model):
         self,
         position: tf.Tensor,
     ) -> "LBfgsOptimizerResults":
-        return tfp.optimizer.lbfgs_minimize(
-            lambda x: tfp.math.value_and_gradient(
+        if self.options.jit_map and JIT_COMPILE:
+            # Differentiating across a `jit_compile` boundary fails, so value and gradient are one cluster
+            # (see `_nuts_target`)
+            # Built once per model: a new `tf.function` per call would recompile XLA for every MAP stage and chain
+            if getattr(self, "_map_value_and_gradient", None) is None:
+                self._map_value_and_gradient = tf.function(
+                    lambda x: tfp.math.value_and_gradient(self._map_loss, x),
+                    jit_compile=True,
+                )
+            value_and_gradient = self._map_value_and_gradient
+        else:
+            value_and_gradient = lambda x: tfp.math.value_and_gradient(  # noqa: E731
                 self.vals_and_grads,
                 x,
                 auto_unpack_single_arg=False,
                 use_gradient_tape=True,
-            ),
+            )
+        return tfp.optimizer.lbfgs_minimize(
+            value_and_gradient,
             initial_position=position,
             tolerance=self.tolerance,
             x_tolerance=self.x_tolerance,
@@ -1749,7 +1764,7 @@ class TFPosteriorModel(ks.Model):
         """
         log_prob = self.unnormalized_posterior_log_prob
 
-        @tf.function(jit_compile=True)
+        @tf.function(jit_compile=JIT_COMPILE)
         def value_and_gradient(position: tf.Tensor) -> tuple[tf.Tensor, tf.Tensor]:
             return tfp.math.value_and_gradient(log_prob, position)
 
@@ -1966,8 +1981,16 @@ class TFPosteriorModel(ks.Model):
                 }
             )
 
-    @tf.function(jit_compile=JIT_COMPILE)
-    def _sample_chain_chunk(
+    def _sample_chain_chunk(self, *args, **kwargs):
+        # Built on first use: the compile flag is a config option, not known at class definition
+        if getattr(self, "_chunk_fn", None) is None:
+            self._chunk_fn = tf.function(
+                self._sample_chain_chunk_body,
+                jit_compile=self.options.jit_hmc and JIT_COMPILE,
+            )
+        return self._chunk_fn(*args, **kwargs)
+
+    def _sample_chain_chunk_body(
         self,
         state: tf.Tensor,
         kernel: tfp.mcmc.TransitionKernel,

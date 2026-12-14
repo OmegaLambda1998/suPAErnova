@@ -1648,7 +1648,7 @@ class TFPAEModel(ks.Model):
                     loss=loss,
                     metrics=self.metrics,
                     run_eagerly=self.stage.debug,
-                    jit_compile=JIT_COMPILE,
+                    jit_compile=self.options.jit_compile and JIT_COMPILE,
                 )
 
                 phase = tf.convert_to_tensor(self.stage.data.time, dtype=tf.float32)

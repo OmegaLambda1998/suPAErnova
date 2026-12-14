@@ -87,7 +87,8 @@ IS_ROCM = any(
     for gpu in GPUS
 )
 TF_CTX = tf.device("/CPU:0") if IS_ROCM else nullcontext()
-JIT_COMPILE = False
+# Global XLA switch, AND-ed with each stage's own `jit_compile` option: False here disables XLA everywhere
+JIT_COMPILE = True
 
 HUGE = tf.float16.max
 

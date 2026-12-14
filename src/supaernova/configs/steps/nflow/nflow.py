@@ -101,6 +101,9 @@ class NFlowConfig(BackendConfig):
     # and early stopping then happen only at chunk ends (patience is checked to the nearest chunk). Same maths as `fit`;
     # the TensorBoard curves have one point per chunk and BackupAndRestore is not used.
     chunk_epochs: NonNegativeInt = 500
+    # Compile the training step with XLA (`jit_compile=True`). Same maths; off by default. The flow's permutations are
+    # `GatherPermute`s, so this is also correct on GPU (`tfb.Permute.inverse` is not under XLA-GPU).
+    jit_compile: bool = False
     # Validate every `validation_freq` epochs (Keras `fit` only); `patience` counts epochs. Chunked training
     # validates once per chunk instead.
     validation_freq: PositiveInt = 10
