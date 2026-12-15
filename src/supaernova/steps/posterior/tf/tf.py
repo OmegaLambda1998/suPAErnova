@@ -174,6 +174,7 @@ class TFPosteriorModel(ks.Model):
         self.covariance_window: float = self.options.covariance_window
         self.init_dispersion: float = self.options.init_dispersion
         self.laplace_chunk: int = self.options.laplace_chunk
+        self.laplace_hessian: str = self.options.laplace_hessian
         # Whitened step size: NUTS starts every coordinate at this fraction of a
         # posterior standard deviation and dual averaging adapts from there
         self.whitened_step_size: float = 0.5
@@ -2664,9 +2665,25 @@ class TFPosteriorModel(ks.Model):
         for start in range(0, n_sn, chunk):
             idx = tf.range(start, min(start + chunk, n_sn))
             with self._restricted_to_sn(idx):
-                parts.append(
-                    self._finite_difference_hessian(tf.gather(position, idx, axis=-2))
-                )
+                chunk_position = tf.gather(position, idx, axis=-2)
+                if self.laplace_hessian == "autodiff":
+                    part = self._autodiff_hessian(chunk_position)
+                    bad = tf.logical_not(
+                        tf.reduce_all(tf.math.is_finite(part), axis=(-2, -1))
+                    )
+                    if bool(tf.reduce_any(bad)):
+                        self.log.warning(
+                            f"Autodiff Hessian not finite for {int(tf.reduce_sum(tf.cast(bad, tf.int32)))} "
+                            "SNe in this chunk; using finite differences for them"
+                        )
+                        part = tf.where(
+                            bad[:, None, None],
+                            self._finite_difference_hessian(chunk_position),
+                            part,
+                        )
+                    parts.append(part)
+                else:
+                    parts.append(self._finite_difference_hessian(chunk_position))
         hessian = tf.concat(parts, axis=0)
         n_finite = int(
             tf.reduce_sum(
@@ -2676,7 +2693,7 @@ class TFPosteriorModel(ks.Model):
             )
         )
         self.log.info(
-            f"Laplace Hessian (finite differences, chunks of {chunk} SNe): "
+            f"Laplace Hessian ({self.laplace_hessian}, chunks of {chunk} SNe): "
             f"{n_finite}/{n_sn} SNe finite"
         )
         return -hessian
@@ -2692,6 +2709,28 @@ class TFPosteriorModel(ks.Model):
         return tape.gradient(
             total, position, unconnected_gradients=tf.UnconnectedGradients.ZERO
         )
+
+    def _autodiff_hessian(self, position: tf.Tensor) -> tf.Tensor:
+        """Per-SN Hessian by differentiating the gradient, ``[sn, p, p]``.
+
+        Row ``j`` is the gradient of ``∂ Σ_sn log p / ∂u_j`` over every SN's
+        position at once, which is exact since SNe are independent. Costs
+        ``p`` backward passes over a second-order graph.
+        """
+        n_params = int(position.shape[-1])
+        with tf.GradientTape(persistent=True) as outer:
+            outer.watch(position)
+            gradient = self._target_gradient(position)
+            columns = [gradient[..., j] for j in range(n_params)]
+        rows = [
+            outer.gradient(
+                column, position, unconnected_gradients=tf.UnconnectedGradients.ZERO
+            )[0]
+            for column in columns
+        ]
+        del outer
+        hessian = tf.stack(rows, axis=-2)
+        return 0.5 * (hessian + tf.linalg.matrix_transpose(hessian))
 
     def _finite_difference_hessian(self, position: tf.Tensor) -> tf.Tensor:
         """Per-SN Hessian from central differences of the gradient, ``[sn, p, p]``.

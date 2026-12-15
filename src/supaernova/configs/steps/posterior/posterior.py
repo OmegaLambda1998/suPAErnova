@@ -236,6 +236,11 @@ class PosteriorConfig(BackendConfig):
     # model's second derivatives are non-finite). `laplace_chunk` SNe are
     # processed at a time to bound memory (0 = all at once).
     laplace_chunk: NonNegativeInt = 0
+    # How the Laplace Hessian is taken. "finite_difference" (default) differences the gradient at 1% of each prior
+    # scale, which is noisy in float32 when the Hessian is badly conditioned (spurious negative eigenvalues).
+    # "autodiff" differentiates the gradient exactly, `p` backward passes per chunk, and falls back to finite
+    # differences for any SN whose autodiff Hessian is not finite.
+    laplace_hessian: Literal["finite_difference", "autodiff"] = "finite_difference"
     # --- Optional ---
     debug: bool = False
     profile: bool = True
