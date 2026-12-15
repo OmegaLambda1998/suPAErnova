@@ -32,7 +32,7 @@ class MaskOptions:
 
     # Max-central |ΔM| within the largest |ΔM| the encoder produced on its training SNe
     # (`model.delta_m_support`). Skipped if the model has none.
-    delta_m_support: bool = True
+    delta_m_support: bool = False
     # Max-central (ΔAv, u1, u2, u3) inside `model.u_latent_bounds`
     u_latents: bool = False
     # Peak phase (observed phase + max-central Δp·range) within `peak_phase_max` days of 0
