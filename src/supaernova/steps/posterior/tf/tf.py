@@ -1771,7 +1771,12 @@ class TFPosteriorModel(ks.Model):
 
         @tf.custom_gradient
         def target(position: tf.Tensor):
-            value, gradient = value_and_gradient(position)
+            # NUTS differentiates `target` under a tape, which would also record this call and
+            # split the ``jit_compile`` function into forward/backward halves: the loop's saved
+            # activations (a TensorList) then cross the XLA/TF boundary and the run fails
+            # ("TensorList crossing the XLA/TF boundary"). The gradient below replaces that, so
+            # hide the call from the tape.
+            value, gradient = value_and_gradient(tf.stop_gradient(position))
 
             def grad(upstream: tf.Tensor, variables: "list[tf.Variable] | None" = None):
                 d_position = upstream[..., None] * gradient
