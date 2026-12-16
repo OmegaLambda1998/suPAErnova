@@ -653,6 +653,11 @@ class TFPAEModel(ks.Model):
         )  # Only calculate physical latent penalties if at least one penalty scaling is > 0
 
         self.loss_covariance_penalty: float = self.options.loss_covariance_penalty
+        self.loss_nl_quad_penalty: float = self.options.loss_nl_quad_penalty
+        self.loss_nl_quad_delta_av: bool = self.options.loss_nl_quad_delta_av
+        if self.loss_nl_quad_penalty > 0 and not self.physical_latents:
+            err = "`loss_nl_quad_penalty > 0` needs `physical_latents=True`"
+            raise ValueError(err)
 
         self.loss_clip_delta: float = self.options.loss_clip_delta
 
@@ -666,6 +671,7 @@ class TFPAEModel(ks.Model):
         self.cov_excess_loss_tracker: ks.metrics.Metric = ks.metrics.Mean(
             name="loss_cov_excess"
         )
+        self.nl_loss_tracker: ks.metrics.Metric = ks.metrics.Mean(name="loss_nl")
 
         self.val_loss_tracker: ks.metrics.Metric = ks.metrics.Mean(name="val_loss")
         self.val_pred_loss_tracker: ks.metrics.Metric = ks.metrics.Mean(
@@ -685,6 +691,9 @@ class TFPAEModel(ks.Model):
         )
         self.val_cov_excess_loss_tracker: ks.metrics.Metric = ks.metrics.Mean(
             name="val_loss_cov_excess"
+        )
+        self.val_nl_loss_tracker: ks.metrics.Metric = ks.metrics.Mean(
+            name="val_loss_nl"
         )
 
     @override
@@ -729,6 +738,8 @@ class TFPAEModel(ks.Model):
         if self.loss_covariance_penalty > 0:
             metrics.append(self.cov_loss_tracker)
             metrics.append(self.cov_excess_loss_tracker)
+        if self.loss_nl_quad_penalty > 0:
+            metrics.append(self.nl_loss_tracker)
         return metrics
 
     @property
@@ -750,6 +761,8 @@ class TFPAEModel(ks.Model):
         if self.loss_covariance_penalty > 0:
             metrics.append(self.val_cov_loss_tracker)
             metrics.append(self.val_cov_excess_loss_tracker)
+        if self.loss_nl_quad_penalty > 0:
+            metrics.append(self.val_nl_loss_tracker)
         return metrics
 
     @override
@@ -1084,6 +1097,11 @@ class TFPAEModel(ks.Model):
             # Logged (not optimised): the loss relative to the finite-sample floor
             cov_excess = self.loss_covariance_penalty * (loss_cov - cov_floor)
 
+        if self.loss_nl_quad_penalty > 0:
+            loss_terms[self.nl_loss_tracker.name] = self._nl_quad_loss(
+                latents, mask_sn
+            )
+
         total_loss = tf.add_n(loss_terms.values())
         if self.loss_covariance_penalty > 0:
             loss_terms[self.cov_excess_loss_tracker.name] = cov_excess
@@ -1091,6 +1109,44 @@ class TFPAEModel(ks.Model):
 
         self._loss_terms = loss_terms
         return total_loss
+
+    def _nl_quad_loss(self, latents: tf.Tensor, mask_sn: tf.Tensor) -> tf.Tensor:
+        """Penalty on the quadratic dependence of the physical latents.
+
+        Latent order is (ΔAv, z1..zN, ΔM, Δp), N = `n_z_latents`. Each target (ΔM, and ΔAv if
+        `loss_nl_quad_delta_av`) is correlated with the squares and products of the
+        latents it should be independent of. Everything is standardised on the
+        unmasked SNe of the batch, like the covariance term, and the penalty is
+        `w * mean(r²)` over the (target, feature) pairs. Latents not trained yet are
+        zero and contribute nothing.
+        """
+        mw = tf.cast(mask_sn, tf.float32)
+        n = tf.maximum(tf.reduce_sum(mw[:, 0]), 2.0)
+        active = tf.cast(self.encoder.latent_rank < self.encoder.stage_num, tf.float32)
+        lat = latents[:, 0, :] * active
+        mu = tf.reduce_sum(lat * mw, axis=0) / n
+        centred = (lat - mu) * mw
+        u = centred / tf.sqrt(tf.reduce_sum(centred * centred, axis=0) / n + 1e-12)
+
+        def quad(cols: list[int]) -> tf.Tensor:
+            feats = tf.stack(
+                [u[:, a] * u[:, b] for i, a in enumerate(cols) for b in cols[i:]],
+                axis=1,
+            )
+            fc = (feats - tf.reduce_sum(feats * mw, axis=0) / n) * mw
+            return fc / tf.sqrt(tf.reduce_sum(fc * fc, axis=0) / n + 1e-12)
+
+        def sum_r2(target: tf.Tensor, feats: tf.Tensor) -> tuple[tf.Tensor, int]:
+            r = tf.reduce_sum(target[:, None] * feats, axis=0) / n
+            return tf.reduce_sum(tf.square(r)), int(feats.shape[1])
+
+        zs = list(range(1, self.n_z_latents + 1))
+        delta_m = self.n_z_latents + 1
+        total, count = sum_r2(u[:, delta_m], quad([0, *zs]))
+        if self.loss_nl_quad_delta_av and zs:
+            s2, n2 = sum_r2(u[:, 0], quad(zs))
+            total, count = total + s2, count + n2
+        return self.loss_nl_quad_penalty * total / count
 
     @override
     def train_step(

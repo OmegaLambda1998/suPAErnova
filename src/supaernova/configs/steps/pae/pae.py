@@ -237,6 +237,11 @@ class PAEConfig(BackendConfig):
     loss_delta_m_penalty: NonNegativeFloat = 0
     loss_delta_p_penalty: NonNegativeFloat = 0
     loss_covariance_penalty: NonNegativeFloat = 50000
+    # Penalty on the *nonlinear* dependence of the physical latents, the quadratic counterpart of the covariance term:
+    # ΔM against the squares and products of (ΔAv, z), and (if `loss_nl_quad_delta_av`) ΔAv against those of z.
+    # Same scale as `loss_covariance_penalty` (50000 is the same strength per pair). 0 disables it.
+    loss_nl_quad_penalty: NonNegativeFloat = 0
+    loss_nl_quad_delta_av: bool = True
     loss_clip_delta: PositiveFloat = 25
     # Validate every `validation_freq` epochs (Keras `fit`). Early stopping only sees validated epochs, so
     # it can only stop on one (`patience` stays in epochs, rounded up to a whole number of validations).
