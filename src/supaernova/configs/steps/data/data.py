@@ -14,7 +14,7 @@ from pydantic import (
     model_validator,
 )
 
-from supaernova.analysis.spectra import ComparisonPlot, SpectraPlot
+from supaernova.analysis.spectra import ComparisonPlot, SpectraPlot, SurfacePlot
 from supaernova.configs.steps import StepAnalysis, StepConfig, StepResult
 from supaernova.configs.steps.variants import VariantConfig
 from supaernova.utils import resolve_path
@@ -120,6 +120,7 @@ class DataStepAnalysis(StepAnalysis):
     # --- Optional ---
     plot_spectra: SpectraPlot | list[SpectraPlot] | None = None
     plot_summary: SpectraPlot | list[SpectraPlot] | None = None
+    plot_surface: SurfacePlot | list[SurfacePlot] | None = None
     plot_comparison: ComparisonPlot | list[ComparisonPlot] | None = None
     # === Model Validators ===
     # --- Before ---

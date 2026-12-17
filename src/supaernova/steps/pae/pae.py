@@ -663,6 +663,27 @@ class PAE(ModelStep[PAEConfig]):
                             )
                             return False
 
+                if self.analysis.plot_surface is not None:
+                    if not isinstance(self.analysis.plot_surface, list):
+                        self.analysis.plot_surface = [self.analysis.plot_surface]
+                    for opts in self.analysis.plot_surface:
+                        name = "surface" if opts.name is None else opts.name
+                        for suffix in ("", "_residual") if opts.residual else ("",):
+                            savepath = (
+                                self.paths.plots
+                                / PREFIX_SUBSET[dt]
+                                / str(self.options.seed)
+                                / str(stage)
+                                / f"{name}{suffix}.{opts.ext}"
+                                if opts.savepath is None
+                                else opts.savepath
+                            )
+                            if not savepath.exists():
+                                self.log.debug(
+                                    f"{self.name} is missing analyses as {savepath} does not exist"
+                                )
+                                return False
+
                 if self.analysis.plot_latents is not None:
                     if not isinstance(self.analysis.plot_latents, list):
                         self.analysis.plot_latents = [self.analysis.plot_latents]
@@ -817,6 +838,63 @@ class PAE(ModelStep[PAEConfig]):
                 )
         return rtn
 
+    def _plot_surface(
+        self,
+        dt: str,
+        stage: PAEStage,
+        input_mask: "npt.NDArray[np.bool_]",
+        input_sn_mask: "npt.NDArray[np.bool_]",
+        input_spec_mask: "npt.NDArray[np.bool_]",
+        input_wl_mask: "npt.NDArray[np.bool_]",
+        output_amp: "npt.NDArray[np.float64]",
+    ) -> None:
+        """Pseudo-3D surface of the data (broad line) and the stage's reconstruction (narrow line)."""
+        if self.analysis.plot_surface is None:
+            return
+        if not isinstance(self.analysis.plot_surface, list):
+            self.analysis.plot_surface = [self.analysis.plot_surface]
+        data = getattr(self, f"{dt}data")
+        for opts in self.analysis.plot_surface:
+            o = opts.model_copy(deep=True)
+            if o.name is None:
+                o.name = "surface"
+            if o.savepath is None:
+                o.savepath = (
+                    self.paths.plots
+                    / PREFIX_SUBSET[dt]
+                    / str(self.model.seed)
+                    / str(stage.stage)
+                )
+            o.savepath.mkdir(parents=True, exist_ok=True)
+            self.log.debug(f"Plotting {o.name}")
+            if o.plot_kwargs is None:
+                o.plot_kwargs = {
+                    "title": f"{PREFIX_SUBSET[dt]}_{self.name}_{stage.name} {o.name}"
+                }
+            SpectraPlotter.plot_surface(
+                data,
+                o,
+                mask=input_mask,
+                sn_mask=input_sn_mask,
+                spec_mask=input_spec_mask,
+                wl_mask=input_wl_mask,
+                fit_amplitude=output_amp,
+            )
+            if o.residual:
+                r = o.model_copy(deep=True)
+                r.name = f"{o.name}_residual"
+                if not (r.savepath / f"{r.name}.{r.ext}").exists():
+                    SpectraPlotter.plot_surface(
+                        data,
+                        r,
+                        mask=input_mask,
+                        sn_mask=input_sn_mask,
+                        spec_mask=input_spec_mask,
+                        wl_mask=input_wl_mask,
+                        fit_amplitude=output_amp,
+                        residual=True,
+                    )
+
     def _plot_latents(
         self,
         dt: str,
@@ -944,6 +1022,16 @@ class PAE(ModelStep[PAEConfig]):
                     input_wl_mask,
                     loss,
                     pred_loss,
+                    output_amp,
+                )
+
+                self._plot_surface(
+                    dt,
+                    stage,
+                    input_mask,
+                    input_sn_mask,
+                    input_spec_mask,
+                    input_wl_mask,
                     output_amp,
                 )
 

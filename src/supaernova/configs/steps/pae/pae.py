@@ -19,7 +19,7 @@ from pydantic import (
 )
 
 from supaernova.analysis.distribution import DistributionPlot
-from supaernova.analysis.spectra import ComparisonPlot
+from supaernova.analysis.spectra import ComparisonPlot, ResidualSurfacePlot
 from supaernova.configs.base import BaseConfig
 from supaernova.configs.steps.data import DataStepConfig, LazySNPAEData
 from supaernova.configs.steps.models import BackendConfig, ModelConfig
@@ -163,6 +163,7 @@ class PAEStepAnalysis(StepAnalysis):
     # --- Required ---
     # --- Optional ---
     plot_comparison: ComparisonPlot | list[ComparisonPlot] | None = None
+    plot_surface: ResidualSurfacePlot | list[ResidualSurfacePlot] | None = None
     plot_latents: DistributionPlot | list[DistributionPlot] | None = None
     # === Model Validators ===
     # --- Before ---

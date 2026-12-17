@@ -832,6 +832,22 @@ class Sim(Step[SimConfig]):
                     )
                     return False
 
+        if self.analysis.plot_surface is not None:
+            if not isinstance(self.analysis.plot_surface, list):
+                self.analysis.plot_surface = [self.analysis.plot_surface]
+            for opts in self.analysis.plot_surface:
+                name = "surface" if opts.name is None else opts.name
+                savepath = (
+                    self.paths.plots / str(self.seed) / f"{name}.{opts.ext}"
+                    if opts.savepath is None
+                    else opts.savepath
+                )
+                if not savepath.exists():
+                    self.log.debug(
+                        f"{self.name} is missing analyses as {savepath} does not exist"
+                    )
+                    return False
+
         if self.analysis.plot_comparison is not None:
             if not isinstance(self.analysis.plot_comparison, list):
                 self.analysis.plot_comparison = [self.analysis.plot_comparison]
@@ -905,6 +921,36 @@ class Sim(Step[SimConfig]):
                         wl_mask=data.wl_mask,
                     )
 
+    def _plot_surface(self) -> None:
+        if self.analysis.plot_surface is not None:
+            if not isinstance(self.analysis.plot_surface, list):
+                self.analysis.plot_surface = [self.analysis.plot_surface]
+            for opts in self.analysis.plot_surface:
+                for dataset in ["", "train_", "test_"]:
+                    o = opts.model_copy(deep=True)
+                    if o.name is None:
+                        o.name = f"{dataset}surface"
+                    if o.savepath is None:
+                        o.savepath = self.paths.plots / str(self.seed)
+                    o.savepath.mkdir(parents=True, exist_ok=True)
+                    if (o.savepath / f"{o.name}.{o.ext}").exists():
+                        continue
+                    self.log.debug(f"Plotting {o.name}")
+                    if o.plot_kwargs is None:
+                        o.plot_kwargs = {"title": f"{dataset}{self.name} surface"}
+                    data = getattr(self.results, f"{dataset}data")
+                    if dataset:
+                        data = data[0]
+                    data.load()
+                    SpectraPlotter.plot_surface(
+                        data,
+                        o,
+                        mask=data.mask,
+                        sn_mask=data.sn_mask,
+                        spec_mask=data.spec_mask,
+                        wl_mask=data.wl_mask,
+                    )
+
     def _plot_comparison(self) -> None:
         if self.analysis.plot_comparison is not None:
             if not isinstance(self.analysis.plot_comparison, list):
@@ -940,6 +986,7 @@ class Sim(Step[SimConfig]):
             return
         self._plot_spectra()
         self._plot_summary()
+        self._plot_surface()
         self._plot_comparison()
 
     @override

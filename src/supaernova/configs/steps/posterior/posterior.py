@@ -18,7 +18,12 @@ from pydantic import (
 
 from supaernova.analysis.dispersion import DispersionPlot
 from supaernova.analysis.distribution import DistributionPlot
-from supaernova.analysis.spectra import ComparisonArrayPlot, ComparisonPlot, SpectraPlot
+from supaernova.analysis.spectra import (
+    ComparisonArrayPlot,
+    ComparisonPlot,
+    SpectraPlot,
+    SurfaceFitPlot,
+)
 from supaernova.configs.base import BaseConfig
 from supaernova.configs.steps import StepAnalysis, StepResult
 from supaernova.configs.steps.data import DataStepConfig
@@ -171,6 +176,7 @@ class PosteriorStepAnalysis(StepAnalysis):
     plot_comparison: ComparisonPlot | list[ComparisonPlot] | None = None
     plot_comparison_spectra: SpectraPlot | list[SpectraPlot] | None = None
     plot_comparison_array: ComparisonArrayPlot | list[ComparisonArrayPlot] | None = None
+    plot_surface: SurfaceFitPlot | list[SurfaceFitPlot] | None = None
     # === Model Validators ===
     # --- Before ---
     # --- After ---

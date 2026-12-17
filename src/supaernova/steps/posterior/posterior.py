@@ -785,6 +785,27 @@ class Posterior(ModelStep[PosteriorConfig]):
                             )
                             return False
 
+                if self.analysis.plot_surface is not None:
+                    if not isinstance(self.analysis.plot_surface, list):
+                        self.analysis.plot_surface = [self.analysis.plot_surface]
+                    for opts in self.analysis.plot_surface:
+                        name = "surface" if opts.name is None else opts.name
+                        for suffix in ("", "_residual") if opts.residual else ("",):
+                            savepath = (
+                                self.paths.plots
+                                / str(self.seeds[0])
+                                / subset
+                                / str(seed)
+                                / f"{name}{suffix}.{opts.ext}"
+                                if opts.savepath is None
+                                else opts.savepath
+                            )
+                            if not savepath.exists():
+                                self.log.debug(
+                                    f"{self.name} is missing analyses as {savepath} does not exist"
+                                )
+                                return False
+
                 if self.analysis.plot_comparison_array is not None:
                     if not isinstance(self.analysis.plot_comparison_array, list):
                         self.analysis.plot_comparison_array = [
@@ -1961,6 +1982,88 @@ class Posterior(ModelStep[PosteriorConfig]):
                 )
         return rtn
 
+    def _plot_surface(
+        self,
+        subset: str,
+        seed: int,
+        results: "PosteriorStepResult",
+        model: "TFPosteriorModel",
+        data: "LazySNPAEData",
+        input_mask: "npt.NDArray[np.bool_]",
+        input_sn_mask: "npt.NDArray[np.bool_]",
+        input_spec_mask: "npt.NDArray[np.bool_]",
+        input_wl_mask: "npt.NDArray[np.bool_]",
+    ) -> None:
+        """Pseudo-3D surface of the data (broad line) and the posterior fit (narrow line)."""
+        if self.analysis.plot_surface is None:
+            return
+        if not isinstance(self.analysis.plot_surface, list):
+            self.analysis.plot_surface = [self.analysis.plot_surface]
+        for opts in self.analysis.plot_surface:
+            o = opts.model_copy(deep=True)
+            if o.name is None:
+                o.name = "surface"
+            if o.savepath is None:
+                o.savepath = self.paths.plots / str(self.seeds[0]) / subset / str(seed)
+            o.savepath.mkdir(parents=True, exist_ok=True)
+            names = [o.name, f"{o.name}_residual"] if o.residual else [o.name]
+            if all((o.savepath / f"{n}.{o.ext}").exists() for n in names):
+                continue
+            self.log.debug(f"Plotting {o.name}")
+            if o.plot_kwargs is None:
+                o.plot_kwargs = {"title": f"{subset}_{self.name}_{o.name}"}
+
+            samples = results.hmc.samples
+            log_prob = results.hmc.log_prob
+            if o.reduce == "mean":
+                reduce_samples = samples.mean(axis=0, keepdims=True)
+            elif o.reduce == "median":
+                reduce_samples = np.median(samples, axis=0, keepdims=True)
+            else:
+                reduce_samples = np.array(
+                    [
+                        np.array(
+                            [
+                                max_central(
+                                    samples[..., sn, pos], weight=log_prob[..., sn]
+                                )[1]
+                                for pos in range(samples.shape[-1])
+                            ]
+                        )
+                        for sn in range(samples.shape[-2])
+                    ]
+                )[None, ...]
+            pos_position = model.map.unconstrain(
+                model.map.get_position(reduce_samples), full=True
+            )
+            pos_amplitude = model(
+                pos_position,
+                training=False,
+                input_phase=data.time,
+                input_amp=data.amplitude,
+                input_sigma=data.sigma,
+                mask=input_mask,
+                sn_mask=input_sn_mask,
+                spec_mask=input_spec_mask,
+                wl_mask=input_wl_mask,
+                additional_outputs=True,
+            )[3][0, ...]
+
+            for residual in (False, True) if o.residual else (False,):
+                r = o.model_copy(deep=True)
+                if residual:
+                    r.name = f"{o.name}_residual"
+                SpectraPlotter.plot_surface(
+                    data,
+                    r,
+                    mask=self._select_mask(o, model, results, input_mask),
+                    sn_mask=input_sn_mask,
+                    spec_mask=input_spec_mask,
+                    wl_mask=input_wl_mask,
+                    fit_amplitude=pos_amplitude.numpy(),
+                    residual=residual,
+                )
+
     def _plot_comparison_array(
         self,
         subset: str,
@@ -2574,6 +2677,21 @@ class Posterior(ModelStep[PosteriorConfig]):
                 map_best_results.append(results.map.best_u_latents)
                 map_init_results = np.concatenate(map_init_results, axis=-1)
                 map_best_results = np.concatenate(map_best_results, axis=-1)
+
+                try:
+                    self._plot_surface(
+                        subset,
+                        seed,
+                        results,
+                        model,
+                        data,
+                        input_mask.copy(),
+                        input_sn_mask.copy(),
+                        input_spec_mask.copy(),
+                        input_wl_mask.copy(),
+                    )
+                except Exception as e:
+                    self.log.warning(e)
 
                 try:
                     self._plot_comparison(

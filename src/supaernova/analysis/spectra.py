@@ -3,13 +3,16 @@ from pathlib import Path
 
 import numpy as np
 from numpy import typing as npt  # noqa: TC002
-from pydantic import PositiveInt  # noqa: TC002
+from pydantic import PositiveInt, NonNegativeInt  # noqa: TC002
 from matplotlib.colors import to_rgba
 from matplotlib.transforms import blended_transform_factory
+from matplotlib.cm import ScalarMappable
+from matplotlib.colors import SymLogNorm, LinearSegmentedColormap
+from mpl_toolkits.mplot3d.art3d import Line3DCollection, Poly3DCollection
 
 from supaernova.utils import pp, SNR
 
-from .analysis import Plotter, AbstractPlot
+from .analysis import COLOURS, Plotter, AbstractPlot, scale_lightness
 
 if TYPE_CHECKING:
     from typing import Any
@@ -35,6 +38,41 @@ class SpectraPlot(AbstractPlot):
     select: bool = False
     # Boone+21 table (e.g. twins/boone21_sn.csv) relative to the data dir, for `select`
     twins: str | None = None
+
+
+class SurfacePlot(SpectraPlot):
+    """Options of `SpectraPlotter.plot_surface` (pseudo-3D wavelength-phase-amplitude)."""
+
+    # Number of phase bins (or explicit bin edges) the spectra are merged into;
+    # 0 keeps every spectrum of every SN as its own slice (use with `sn`)
+    phase_bins: NonNegativeInt | list[float] = 20
+    phase_range: tuple[float, float] | None = None
+    ribbon: Literal["std", "sem", "none"] = "std"
+    # Restrict to these SN names (default: all)
+    sn: str | list[str] | None = None
+    elev: float = 35.0
+    azim: float = 45.0
+    # Also draw the photometry (one point per band observation; merged means per phase bin)
+    # Fixed amplitude (z) axis range so surfaces are comparable; None autoscales
+    amplitude_range: tuple[float, float] | None = (0.0, 1.0)
+    photometry: bool = True
+    # Band names, in filter order (default: U B V R I for five bands, else "Band i")
+    bands: list[str] | None = None
+
+
+class ResidualSurfacePlot(SurfacePlot):
+    """`SurfacePlot` of a model fit/reconstruction against the data."""
+
+    # Also draw the surface of the residual (data - fit) as `<name>_residual`
+    residual: bool = True
+    # Fixed z range of the residual surface
+    residual_range: tuple[float, float] = (-0.2, 0.2)
+
+
+class SurfaceFitPlot(ResidualSurfacePlot):
+    """`ResidualSurfacePlot` of a posterior fit; `reduce` picks the HMC sample used."""
+
+    reduce: Literal["mean", "median", "max_central"] = "max_central"
 
 
 class ComparisonPlot(SpectraPlot):
@@ -495,6 +533,336 @@ class SpectraPlotter(Plotter):
         leg.set_in_layout(True)
         # We don't want the layout to change at this point.
         fig.set_layout_engine("none")
+        if save:
+            fig = Plotter.save(fig, savepath)
+            Plotter.close(fig, ax)
+            return None, None
+        return fig, ax
+
+    @staticmethod
+    def plot_surface(
+        data: "LazySNPAEData",
+        config: "SpectraPlot",
+        *args: "Any",
+        fig: "Figure | None" = None,
+        ax: "Axis | None" = None,
+        force: bool = False,
+        save: bool = True,
+        mask: "npt.NDArray[bool] | None" = None,
+        sn_mask: "npt.NDArray[bool] | None" = None,
+        spec_mask: "npt.NDArray[bool] | None" = None,
+        wl_mask: "npt.NDArray[bool] | None" = None,
+        sn: "str | list[str] | None" = None,
+        phase_bins: "int | npt.ArrayLike | None" = -1,
+        phase_range: tuple[float, float] | None = None,
+        ribbon: "Literal['std', 'sem', 'none'] | None" = None,
+        elev: float | None = None,
+        azim: float | None = None,
+        photometry: bool | None = None,
+        amplitude_range: "tuple[float, float] | None" = (-1.0, -1.0),
+        bands: list[str] | None = None,
+        fit_amplitude: "npt.NDArray[float] | None" = None,
+        residual: bool = False,
+        residual_range: "tuple[float, float] | None" = None,
+        **kwargs: "Any",
+    ) -> tuple["Figure", "Axis"] | tuple[None, None]:
+        """Pseudo-3D (wavelength, phase, amplitude) view of any set of SNe.
+
+        Generalises `plot_spectra` / the SNPhotometry view (one SN, one line per
+        spectrum) and `plot_summary` (all SNe/spectra merged into one mean ± std):
+        spectra are grouped into phase bins, and each bin is drawn as the mean
+        spectrum over every SN/spectrum in it, with a ±std (or ±sem) ribbon.
+
+        - `sn` selects SNe by name (default: all). One SN with `phase_bins=None`
+          draws each spectrum on its own: the single-SN pseudo-3D view.
+        - `phase_bins=None` keeps every spectrum as its own slice (no merging in phase).
+        - `fit_amplitude` (same shape as `data.amplitude`, e.g. a PAE reconstruction
+          or a posterior fit) is drawn on the same slices as a narrower line over the
+          broader data line, as in the SNPhotometry view.
+        - `residual=True` (with `fit_amplitude`) draws the surface of data - fit instead,
+          on a fixed `residual_range` z axis around a zero plane.
+        - A single phase bin spanning the full range collapses the phase axis,
+          giving `plot_summary`'s mean ± std.
+        """
+        savepath = (config.savepath or Path()) / f"{config.name}.{config.ext}"
+        if savepath.exists() and not force:
+            Plotter.close(fig, ax)
+            return None, None
+        # Explicit arguments override the config; `phase_bins=-1` means "from config".
+        # 0 / None in either place means no phase merging.
+        sn = sn if sn is not None else getattr(config, "sn", None)
+        phase_range = phase_range or getattr(config, "phase_range", None)
+        ribbon = ribbon or getattr(config, "ribbon", "std")
+        elev = elev if elev is not None else getattr(config, "elev", 35.0)
+        azim = azim if azim is not None else getattr(config, "azim", 45.0)
+        photometry = (
+            photometry if photometry is not None else getattr(config, "photometry", True)
+        )
+        bands = bands or getattr(config, "bands", None)
+        if amplitude_range == (-1.0, -1.0):
+            amplitude_range = getattr(config, "amplitude_range", (0.0, 1.0))
+        if np.ndim(phase_bins) == 0 and phase_bins == -1:
+            phase_bins = getattr(config, "phase_bins", 20)
+        if np.ndim(phase_bins) == 0 and not phase_bins:
+            phase_bins = None
+        if residual:
+            if fit_amplitude is None:
+                msg = "A residual surface needs `fit_amplitude`"
+                raise ValueError(msg)
+            residual_range = residual_range or getattr(
+                config, "residual_range", (-0.2, 0.2)
+            )
+        (
+            wl,
+            amplitude,
+            _sigma,
+            sn_name,
+            phase,
+            input_mask,
+            input_sn_mask,
+            _input_spec_mask,
+            _input_wl_mask,
+        ) = SpectraPlotter.prep(
+            data,
+            config,
+            mask=mask,
+            sn_mask=sn_mask,
+            spec_mask=spec_mask,
+            wl_mask=wl_mask,
+            phase=True,
+        )
+
+        if residual:
+            amplitude = amplitude - np.broadcast_to(
+                np.asarray(fit_amplitude, dtype=float), amplitude.shape
+            )
+            fit_amplitude = None
+            amplitude_range = residual_range
+
+        keep_sn = input_sn_mask[:, 0, 0].copy()
+        if sn is not None:
+            names = [sn] if isinstance(sn, str) else list(sn)
+            keep_sn &= np.isin(sn_name[:, 0, 0], names)
+            if not keep_sn.any():
+                msg = f"None of {names} are in the data"
+                raise ValueError(msg)
+
+        base = input_mask.astype(bool) & keep_sn[:, None, None]
+        base &= np.isfinite(amplitude) & np.isfinite(phase)
+        if phase_range is not None:
+            base &= (phase >= phase_range[0]) & (phase <= phase_range[1])
+        phase_flat = np.broadcast_to(phase, base.shape)
+
+        # Spectra rows vs photometry rows (a row is one or the other)
+        spectra_rows = getattr(data, "spectra_mask", None)
+        phot_rows = getattr(data, "phot_mask", None)
+        valid = base & (
+            np.broadcast_to(np.asarray(spectra_rows).astype(bool), base.shape)
+            if spectra_rows is not None
+            else True
+        )
+        # Photometry points: (band, wavelength, phase, amplitude)
+        phot_valid = []
+        eff = getattr(data, "effective_wavelength", None) if photometry else None
+        if eff is not None and phot_rows is not None:
+            eff = np.asarray(eff)
+            is_phot = base & np.broadcast_to(np.asarray(phot_rows).astype(bool), base.shape)
+            # The last channel is the "no band" catch-all
+            phot_valid = [
+                is_phot & (eff[..., a] > 0) for a in range(max(eff.shape[-1] - 1, 0))
+            ]
+        has_phot = any(v.any() for v in phot_valid)
+        if not valid.any() and not has_phot:
+            msg = "No unmasked spectra or photometry to plot"
+            raise ValueError(msg)
+
+        # Common wavelength grid, as in plot_summary
+        if valid.any():
+            x = np.ma.masked_array(wl, ~valid).mean(axis=(0, 1)).filled(np.nan)
+        else:
+            x = np.sort(np.unique(wl[np.any(phot_valid, axis=0)]))
+        wl_order = np.argsort(x) if valid.any() else np.arange(x.size)
+        x = x[wl_order]
+
+        # One group per slice: a phase bin, or (no binning) each spectrum of each SN
+        phase_ref = valid if valid.any() else np.any(phot_valid, axis=0)
+        if phase_bins is None:
+            groups = [
+                (valid[i, j], phase_flat[i, j][valid[i, j]].mean(), (i, j))
+                for i, j in zip(*np.nonzero(valid.any(axis=-1)), strict=True)
+            ]
+            members = [(g[0][None, None, :], g[1], g[2]) for g in groups]
+            n_per = [1] * len(members)
+        else:
+            edges = (
+                np.linspace(
+                    phase_flat[phase_ref | np.any(phot_valid, axis=0) if has_phot else phase_ref].min(),
+                    phase_flat[phase_ref | np.any(phot_valid, axis=0) if has_phot else phase_ref].max(),
+                    phase_bins + 1,
+                )
+                if np.ndim(phase_bins) == 0
+                else np.asarray(phase_bins, dtype=float)
+            )
+            which = np.clip(np.digitize(phase_flat, edges) - 1, 0, len(edges) - 2)
+            members = []
+            n_per = []
+            for b in range(len(edges) - 1):
+                sel = valid & (which == b)
+                if sel.any():
+                    members.append((sel, phase_flat[sel].mean(), None))
+                    n_per.append(int(sel.any(axis=-1).sum()))
+
+        y_phase = np.array([ph for _, ph, _ in members])
+
+        def slice_stats(amp):
+            """Mean and spread of `amp` at each wavelength, for each slice."""
+            y_mean = np.full((len(members), x.size), np.nan)
+            y_err = np.zeros_like(y_mean)
+            usable = valid & np.isfinite(amp)
+            for k, (sel, _ph, idx) in enumerate(members):
+                if idx is not None:
+                    sel = np.zeros_like(valid)
+                    sel[idx] = valid[idx]
+                vals = np.ma.masked_array(amp, ~(sel & usable))
+                count = (~vals.mask).sum(axis=(0, 1))
+                mean = vals.sum(axis=(0, 1)) / np.maximum(count, 1)
+                var = ((vals - mean) ** 2).sum(axis=(0, 1)) / np.maximum(count, 1)
+                err = np.sqrt(var / np.maximum(count, 1)) if ribbon == "sem" else np.sqrt(var)
+                ok = np.asarray(count > 0)
+                y_mean[k] = np.where(ok, mean.filled(np.nan), np.nan)[wl_order]
+                y_err[k] = np.where(ok, err.filled(0.0), 0.0)[wl_order]
+            return y_mean, y_err
+
+        y_mean, y_err = slice_stats(amplitude)
+        fit = None if fit_amplitude is None else np.broadcast_to(np.asarray(fit_amplitude, dtype=float), amplitude.shape)
+        y_fit = slice_stats(fit)[0] if fit is not None else None
+
+        fig, ax = Plotter.init(fig, ax, ax_kwargs={"projection": "3d", "computed_zorder": False})
+        base_colour = to_rgba(COLOURS[0])
+        # Residual lines are coloured by signed residual, centred on 0: blue below, red above,
+        # on a symmetric-log scale (linear within `linthresh`, logarithmic beyond) so small
+        # residuals near 0 are resolved and large ones are compressed
+        resid_lim = max(abs(v) for v in (residual_range or (0.2, 0.2)))
+        resid_cmap = LinearSegmentedColormap.from_list(
+            "residual",
+            ["#08306b", "#2166ac", "#6baed6", "#c8c8c8", "#f4a261", "#d6392f", "#67000d"],
+        )
+        resid_norm = SymLogNorm(
+            linthresh=resid_lim / 30, linscale=0.5, vmin=-resid_lim, vmax=resid_lim, base=10
+        )
+        span = np.ptp(y_phase) if y_phase.size else 0.0
+        # Draw late phases first so earlier (front) slices sit on top, as the single-SN view
+        for k in np.argsort(y_phase)[::-1]:
+            frac = (y_phase.max() - y_phase[k]) / span if span > 0 else 0.5
+            # Earliest phase is the base colour (lightest); later phases darken from it
+            c = scale_lightness(base_colour, 1.0 - 0.55 * (1.0 - frac))
+            ok = np.isfinite(y_mean[k])
+            if not ok.any():
+                continue
+            xs, ys, lo, hi = x[ok], y_mean[k][ok], y_mean[k][ok] - y_err[k][ok], y_mean[k][ok] + y_err[k][ok]
+            if ribbon != "none" and np.any(y_err[k] > 0):
+                verts = [list(zip(xs, np.full_like(xs, y_phase[k]), hi, strict=True))
+                         + list(zip(xs[::-1], np.full_like(xs, y_phase[k]), lo[::-1], strict=True))]
+                ax.add_collection3d(
+                    Poly3DCollection(
+                        verts,
+                        facecolor=to_rgba("0.5", 0.12) if residual else to_rgba(c, 0.25),
+                        edgecolor="none",
+                    )
+                )
+            if residual:
+                # Colour each segment by its signed residual
+                pts = np.column_stack((xs, np.full_like(xs, y_phase[k]), ys))
+                segs = np.stack((pts[:-1], pts[1:]), axis=1)
+                lc = Line3DCollection(segs, cmap=resid_cmap, norm=resid_norm, linewidth=1.2)
+                lc.set_array(0.5 * (ys[:-1] + ys[1:]))
+                ax.add_collection3d(lc)
+            else:
+                ax.plot(xs, np.full_like(xs, y_phase[k]), zs=ys, linewidth=2.2 if fit is not None else 0.8, c=c, **kwargs)
+            if y_fit is not None:
+                fok = np.isfinite(y_fit[k])
+                if fok.any():
+                    fc = scale_lightness(to_rgba("darkorange"), 1.0 - 0.45 * (1.0 - frac))
+                    ax.plot(x[fok], np.full(fok.sum(), y_phase[k]), zs=y_fit[k][fok], linewidth=0.7, c=fc)
+
+        n_phot = 0
+        if has_phot:
+            colours = ["indigo", "violet", "blue", "red", "orange"]
+            n_bands = len(phot_valid)
+            names = bands or (
+                ["U", "B", "V", "R", "I"] if n_bands == 5 else [f"Band {i + 1}" for i in range(n_bands)]
+            )
+            for a, sel in enumerate(phot_valid):
+                if not sel.any():
+                    continue
+                colour = colours[a % len(colours)] if n_bands <= len(colours) else f"C{a}"
+                n_phot += int(sel.sum())
+                px, py, pz = wl[sel], phase_flat[sel], amplitude[sel]
+                merged = phase_bins is not None
+                ax.scatter(
+                    px, py, pz, c=colour, s=3 if merged else 8,
+                    alpha=0.25 if merged else 1.0, label=names[a] if a < len(names) else None,
+                    depthshade=False,
+                )
+                pfit = fit[sel] if fit is not None else None
+                if merged:
+                    # Mean of each band in each phase bin
+                    pbin = np.clip(np.digitize(py, edges) - 1, 0, len(edges) - 2)
+                    fit_line = []
+                    for b in np.unique(pbin):
+                        m = pbin == b
+                        ax.scatter(
+                            px[m].mean(), py[m].mean(), pz[m].mean(), c=colour, s=25,
+                            edgecolors="black", linewidths=0.5, depthshade=False,
+                        )
+                        if pfit is not None and np.isfinite(pfit[m]).any():
+                            fit_line.append((px[m].mean(), py[m].mean(), np.nanmean(pfit[m])))
+                    if len(fit_line) > 1:
+                        fl = np.array(fit_line)
+                        ax.plot(fl[:, 0], fl[:, 1], zs=fl[:, 2], linewidth=0.8, c=colour)
+                elif pfit is not None:
+                    ok = np.isfinite(pfit)
+                    ax.scatter(px[ok], py[ok], pfit[ok], c=colour, marker="x", s=10, linewidths=0.8, depthshade=False)
+        if residual:
+            cbar = fig.colorbar(
+                ScalarMappable(norm=resid_norm, cmap=resid_cmap),
+                ax=ax,
+                shrink=0.6,
+                pad=0.1,
+                label="Residual (symlog scale)",
+            )
+            ticks = resid_lim * np.array([-1, -0.25, -0.05, 0, 0.05, 0.25, 1])
+            cbar.set_ticks(ticks)
+            cbar.set_ticklabels([f"{t:+.3g}" if t else "0" for t in ticks])
+        if fit is not None:
+            ax.plot([], [], [], linewidth=2.2, c=scale_lightness(base_colour, 0.7), label="Data")
+            ax.plot([], [], [], linewidth=0.7, c="darkorange", label="Fit")
+        if has_phot or fit is not None:
+            ax.legend()
+
+        n_sn = int(keep_sn.sum())
+        ax.set_xlabel("Wavelength [Å]")
+        ax.set_ylabel("Phase [Days]")
+        ax.set_zlabel("Residual" if residual else "Amplitude")
+        if amplitude_range is not None:
+            ax.set_zlim(*amplitude_range)
+        # White background with light grid, rather than matplotlib's grey panes
+        for axis in (ax.xaxis, ax.yaxis, ax.zaxis):
+            axis.set_pane_color((1.0, 1.0, 1.0, 0.0))
+            axis._axinfo["grid"]["color"] = (0.85, 0.85, 0.85, 1.0)
+        ax.set_xlim(np.nanmin(x), np.nanmax(x))
+        if n_phot and not valid.any():
+            ax.set_xlim(np.nanmin(wl[wl > 0]), np.nanmax(wl))
+        ax.xaxis.set_inverted(True)
+        if residual and y_phase.size:
+            # Zero-residual reference plane
+            gx = np.array([np.nanmin(x), np.nanmax(x)])
+            gy = np.array([y_phase.min(), y_phase.max()])
+            gx, gy = np.meshgrid(gx, gy)
+            ax.plot_surface(gx, gy, np.zeros_like(gx), color="0.5", alpha=0.12, linewidth=0, shade=False)
+        ax.view_init(elev=elev, azim=azim)
+        title = (config.plot_kwargs or {}).get("title", config.name.capitalize())
+        ax.set_title(f"{title} ({n_sn} SN, {int(sum(n_per))} slices)" if phase_bins is None else f"{title} ({n_sn} SN)")
         if save:
             fig = Plotter.save(fig, savepath)
             Plotter.close(fig, ax)
