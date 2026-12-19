@@ -21,9 +21,9 @@ from supaernova._tf import (
 )
 from supaernova.steps.pae.tf.photometry import (
     _safe_sqrt,
+    band_kernel,
     photometry_amp,
-    photometry_amplitude_setup,
-    photometry_sigma_setup,
+    photometry_sigma,
 )
 
 from .hmc import PosteriorHMCValue
@@ -82,6 +82,7 @@ class TFPosteriorModel(ks.Model):
         global POSTERIORMODELSTEP
         POSTERIORMODELSTEP = config
         self.options: TFPosteriorConfig = config.options
+        self.band_error: str = self.options.band_error
         self.log: Logger = config.log
         self.verbose: bool = config.config.verbose
         self.force: bool = config.config.force
@@ -109,18 +110,9 @@ class TFPosteriorModel(ks.Model):
         self.data_phot_mask: npt.NDArray[np.float64] = self.data.phot_mask
         self.data.clear()
 
-        self.cached_amp: tuple[tf.Tensor, tf.Tensor] = photometry_amplitude_setup(
-            tf.repeat(
-                self.data_wavelength[..., None], self.data_throughput.shape[-1], axis=-1
-            ),
-            self.data_throughput,
-        )
-        self.cached_sigma: tuple[tf.Tensor, tf.Tensor] = photometry_sigma_setup(
-            tf.repeat(
-                self.data_wavelength[..., None], self.data_throughput.shape[-1], axis=-1
-            ),
-            self.data_throughput,
-            self.cached_amp,
+        # The last throughput slot is the spectrum's, which has no filter
+        self.kernel: tf.Tensor = band_kernel(
+            self.data_wavelength, self.data_throughput[..., :-1]
         )
 
         self.data_mask: npt.NDArray[np.bool_] = getattr(config, f"{self.subset}_mask")
@@ -317,7 +309,9 @@ class TFPosteriorModel(ks.Model):
 
         r = interp(self.recon_error)
         sigma_ref = interp(self.sigma_ref_grid)
-        if self.n_bands:
+        # "propagated": every row keeps the per-pixel grids, and a band row's model error is
+        # integrated through its filter in `call`
+        if self.n_bands and self.band_error == "measured":
             spec = tf.cast(self.data_spectra_mask, tf.float32)
             ew = tf.cast(self.data_effective_wavelength[..., :-1], tf.float32)
             r = spec * r + tf.einsum(
@@ -492,6 +486,7 @@ class TFPosteriorModel(ks.Model):
         else:
             sigma_recon, sigma_ref = self.sigma_recon, self.sigma_ref
 
+        decoded_amp = synth_amp
         # Spectral rows keep the decoder spectrum. A band row holds the filter integral
         # at its effective-wavelength bin. Nothing filter-shaped is repeated per walker.
         if input_throughput.shape[-1] == 1:
@@ -500,25 +495,34 @@ class TFPosteriorModel(ks.Model):
             synth_amp = tf.cast(input_spectra_mask, tf.float32) * synth_amp
         else:
             synth_amp = photometry_amp(
-                input_wavelength,
                 synth_amp,
-                input_throughput,
-                input_effective_wavelength,
-                tf.cast(input_spectra_mask, tf.float32),
-                tf.cast(input_phot_mask, tf.float32),
-                self.cached_amp,
+                self.kernel,
+                input_effective_wavelength[..., :-1],
+                input_spectra_mask,
+                input_phot_mask,
             )
         # Model error: a fractional error r times a noise-free scale. Because the scale
         # does not contain the measurement σ, data, sims and bands share it. It adds in
         # quadrature to the measurement σ, which is never integrated through a filter.
         # `_safe_sqrt`: a band row is exactly 0 away from its bin, and XLA's sqrt gradient
         # is NaN there
+        # `band_error = "propagated"`: take the pixel error on the decoded spectrum and
+        # integrate it through each filter (variances add), as `photometry_sigma` does
+        propagated = self.band_error == "propagated" and input_throughput.shape[-1] > 1
+        scale_amp = decoded_amp if propagated else synth_amp
         synth_scale = tf.math.maximum(
-            _safe_sqrt(synth_amp * synth_amp + sigma_ref * sigma_ref), eps
+            _safe_sqrt(scale_amp * scale_amp + sigma_ref * sigma_ref), eps
         )
-        synth_sigma = tf.sqrt(
-            tf.square(sigma_recon * synth_scale) + tf.square(input_sigma)
-        )
+        model_sd = sigma_recon * synth_scale
+        if propagated:
+            model_sd = photometry_sigma(
+                model_sd,
+                self.kernel,
+                input_effective_wavelength[..., :-1],
+                input_spectra_mask,
+                input_phot_mask,
+            )
+        synth_sigma = tf.sqrt(tf.square(model_sd) + tf.square(input_sigma))
 
         # Set missing values to 0 for all times
         synth_amp = tf.where(posterior_mask, synth_amp, tf.zeros_like(synth_amp))
@@ -695,10 +699,9 @@ class TFPosteriorModel(ks.Model):
             "wl_mask",
             "sigma_recon",
             "sigma_ref",
+            "kernel",
         )
         originals = {attr: getattr(self, attr) for attr in sn_attrs}
-        original_cached_amp = self.cached_amp
-        original_cached_sigma = self.cached_sigma
         original_sn_dim = self.sn_dim
 
         map_value_attrs = ("u_delta_av", "delta_m", "delta_p", "bias")
@@ -708,12 +711,6 @@ class TFPosteriorModel(ks.Model):
         try:
             for attr in sn_attrs:
                 setattr(self, attr, tf.gather(originals[attr], valid_indices, axis=0))
-            self.cached_amp = tuple(
-                tf.gather(t, valid_indices, axis=0) for t in original_cached_amp
-            )
-            self.cached_sigma = tuple(
-                tf.gather(t, valid_indices, axis=0) for t in original_cached_sigma
-            )
             self.sn_dim = int(valid_indices.shape[0])
 
             for attr in map_value_attrs:
@@ -732,8 +729,6 @@ class TFPosteriorModel(ks.Model):
         finally:
             for attr in sn_attrs:
                 setattr(self, attr, originals[attr])
-            self.cached_amp = original_cached_amp
-            self.cached_sigma = original_cached_sigma
             self.sn_dim = original_sn_dim
 
             for attr in map_value_attrs:
@@ -819,10 +814,9 @@ class TFPosteriorModel(ks.Model):
                 "wl_mask",
                 "sigma_recon",
                 "sigma_ref",
+                "kernel",
             )
             originals = {attr: getattr(self, attr) for attr in spec_attrs}
-            original_cached_amp = self.cached_amp
-            original_cached_sigma = self.cached_sigma
             original_spec_dim = self.spec_dim
 
             try:
@@ -832,22 +826,12 @@ class TFPosteriorModel(ks.Model):
                         attr,
                         tf.gather(originals[attr], perm, axis=1, batch_dims=1),
                     )
-                self.cached_amp = tuple(
-                    tf.gather(t, perm, axis=1, batch_dims=1)
-                    for t in original_cached_amp
-                )
-                self.cached_sigma = tuple(
-                    tf.gather(t, perm, axis=1, batch_dims=1)
-                    for t in original_cached_sigma
-                )
                 self.spec_dim = new_spec_dim
 
                 yield
             finally:
                 for attr in spec_attrs:
                     setattr(self, attr, originals[attr])
-                self.cached_amp = original_cached_amp
-                self.cached_sigma = original_cached_sigma
                 self.spec_dim = original_spec_dim
 
     def setup_hmc(self) -> None:

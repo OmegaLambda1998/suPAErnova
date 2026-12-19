@@ -19,7 +19,11 @@ from supaernova.configs.steps.data import (
     LazySNPAEDataTuple,
 )
 from supaernova.steps import Step
-from supaernova.steps.pae.tf.photometry import photometry
+from supaernova.steps.pae.tf.photometry import (
+    band_kernel,
+    photometry_amp,
+    photometry_sigma,
+)
 from supaernova.steps.variants import Variant
 from supaernova.utils import resolve_path
 from supaernova.utils.photometry import Filter, band_validity, likelihood_mask
@@ -1127,15 +1131,14 @@ class Data(Step[DataConfig]):
         data["effective_wavelength"] = effective_wavelength
 
         if no_filt_defined:
-            amp, sigma = photometry(
-                data["wavelength"],
-                np.where(pixel_valid, data["amplitude"], 0.0),
-                np.where(pixel_valid, data["sigma"], 0.0),
-                data["throughput"],
-                data["effective_wavelength"],
+            bands = (
+                band_kernel(data["wavelength"], data["throughput"][..., :-1]),
+                data["effective_wavelength"][..., :-1],
                 data["spectra_mask"],
                 data["phot_mask"],
             )
+            amp = photometry_amp(np.where(pixel_valid, data["amplitude"], 0.0), *bands)
+            sigma = photometry_sigma(np.where(pixel_valid, data["sigma"], 0.0), *bands)
             data["amplitude"] = amp.numpy()
             data["sigma"] = sigma.numpy()
 

@@ -19,7 +19,11 @@ from supaernova.configs.steps.sim import (
 )
 from supaernova.steps import Step
 from supaernova.steps.data import DataStep
-from supaernova.steps.pae.tf.photometry import photometry as tf_photometry
+from supaernova.steps.pae.tf.photometry import (
+    band_kernel,
+    photometry_amp,
+    photometry_sigma,
+)
 from supaernova.steps.variants import Variant
 from supaernova.utils import resolve_path
 from supaernova.utils.photometry import Filter, band_validity, likelihood_mask
@@ -334,15 +338,14 @@ class Sim(Step[SimConfig]):
         mask = likelihood_mask(spectrum_row, pixel_valid, effective_wavelength)
         data["mask"] = mask
 
-        amp, sigma = tf_photometry(
-            data["wavelength"],
-            np.where(pixel_valid, data["amplitude"], 0.0),
-            np.where(pixel_valid, data["sigma"], 0.0),
-            data["throughput"],
-            data["effective_wavelength"],
+        bands = (
+            band_kernel(data["wavelength"], data["throughput"][..., :-1]),
+            data["effective_wavelength"][..., :-1],
             data["spectra_mask"],
             data["phot_mask"],
         )
+        amp = photometry_amp(np.where(pixel_valid, data["amplitude"], 0.0), *bands)
+        sigma = photometry_sigma(np.where(pixel_valid, data["sigma"], 0.0), *bands)
         # Nothing outside the mask is a datum
         data["amplitude"] = np.where(mask, amp.numpy(), 0.0)
         data["sigma"] = np.where(mask, sigma.numpy(), 1.0)

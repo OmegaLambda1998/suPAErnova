@@ -4,8 +4,9 @@ Each is a bit-identical (or exactly characterised) replacement for something XLA
 
 - the NFlow permutations: ``tfb.Permute.inverse`` uses ``tf.math.invert_permutation``, which XLA-GPU compiles
   wrongly, so the flow uses ``GatherPermute`` (a gather with a precomputed inverse index) instead;
-- ``photometry``: ``tfp.math.trapz`` (``tf.gather``, whose gradient is a scatter-add: ~8x slower than eager under XLA on a
-  GPU) is written with slices, and ``sqrt`` of an exactly-zero argument gets a gradient of 0 (XLA gives 0 * inf = NaN).
+- photometry: ``tfp.math.trapz`` (``tf.gather``, whose gradient is a scatter-add: ~8x slower than eager under XLA on a
+  GPU) is replaced by slice-built quadrature weights, and ``sqrt`` of an exactly-zero argument gets a gradient of 0 (XLA
+  gives 0 * inf = NaN).
 
 These run on CPU. XLA-CPU does not show the GPU-only miscompile or slowdown, so what the tests can pin is that the
 replacements are the same function and that the gradient is finite and matches eager when compiled.
@@ -13,12 +14,15 @@ replacements are the same function and that the gradient is finite and matches e
 
 import numpy as np
 import pytest
+
 from supaernova._tf import tf, tfp
 from supaernova.steps.nflow.tf.tf import GatherPermute, build_flow_bijectors
 from supaernova.steps.pae.tf.photometry import (
     _safe_sqrt,
-    _trapz,
-    photometry,
+    _trapz_weights,
+    band_kernel,
+    photometry_amp,
+    photometry_sigma,
 )
 
 tfb = tfp.bijectors
@@ -53,19 +57,19 @@ def test_flow_chain_uses_gather_permutes(n_layers):
 # --- photometry: trapezoid and sqrt ------------------------------------------------------------------
 
 
-def test_trapz_is_tfp_trapz_exactly():
+def test_trapz_weights_are_tfp_trapz():
     rng = np.random.default_rng(0)
-    y = tf.constant(rng.normal(size=(2, 3, 4, 50, 5)).astype(np.float32))
+    y = tf.constant(rng.normal(size=(2, 3, 4, 50)).astype(np.float32))
     x = tf.constant(
-        np.cumsum(rng.uniform(1, 3, size=(2, 3, 4, 50, 5)), axis=-2).astype(np.float32)
+        np.cumsum(rng.uniform(1, 3, size=(2, 3, 4, 50)), axis=-1).astype(np.float32)
     )
     with tf.GradientTape(persistent=True) as tape:
         tape.watch(y)
-        ours = _trapz(y, x)
-        theirs = tfp.math.trapz(y, x, axis=-2)
-    np.testing.assert_array_equal(ours.numpy(), theirs.numpy())
-    np.testing.assert_array_equal(
-        tape.gradient(ours, y).numpy(), tape.gradient(theirs, y).numpy()
+        ours = tf.reduce_sum(_trapz_weights(x) * y, axis=-1)
+        theirs = tfp.math.trapz(y, x, axis=-1)
+    np.testing.assert_allclose(ours.numpy(), theirs.numpy(), rtol=1e-5)
+    np.testing.assert_allclose(
+        tape.gradient(ours, y).numpy(), tape.gradient(theirs, y).numpy(), rtol=1e-5
     )
 
 
@@ -121,15 +125,9 @@ def _traced_run(inputs, *, jit):
     def run(amplitude, sigma):
         with tf.GradientTape() as tape:
             tape.watch([amplitude, sigma])
-            amp, sig = photometry(
-                inputs[0],
-                amplitude,
-                sigma,
-                inputs[3],
-                inputs[4],
-                inputs[5],
-                inputs[6],
-            )
+            kernel = band_kernel(inputs[0], inputs[3])
+            amp = photometry_amp(amplitude, kernel, *inputs[4:])
+            sig = photometry_sigma(sigma, kernel, *inputs[4:])
             loss = tf.reduce_sum(amp) + tf.reduce_sum(sig)
         return loss, tape.gradient(loss, [amplitude, sigma])
 

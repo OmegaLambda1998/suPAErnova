@@ -10,7 +10,7 @@ import numpy as np
 from tqdm.keras import TqdmCallback
 
 from supaernova._tf import HUGE, JIT_COMPILE, EarlyStopping, clear_session, ks, tf, tfp
-from supaernova.steps.pae.tf.photometry import _trapz_weights, photometry
+from supaernova.steps.pae.tf.photometry import band_kernel, photometry_amp
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -553,18 +553,18 @@ class TFPAEDecoder(ks.layers.Layer):
             training=training,
             testing=testing,
         )
-        (
-            synth_amp,
-            _,
-        ) = photometry(
-            wavelength,
-            synth_amp,
-            sigma,
-            throughput,
-            effective_wavelength,
-            spectra_mask,
-            phot_mask,
-        )
+        if throughput.shape[-1] == 1:
+            # No filters, only the spectra channel: `photometry_amp` would return exactly
+            # `spectra_mask * amp`, so skip it (as the posterior does)
+            synth_amp = spectra_mask * synth_amp
+        else:
+            synth_amp = photometry_amp(
+                synth_amp,
+                band_kernel(wavelength, throughput[..., :-1]),
+                effective_wavelength[..., :-1],
+                spectra_mask,
+                phot_mask,
+            )
         if mask is not None:
             synth_amp = tf.where(mask, synth_amp, tf.zeros_like(synth_amp))
         return synth_amp
@@ -2039,12 +2039,8 @@ class TFPAEModel(ks.Model):
             filters = np.zeros((0, wl_dim), dtype=np.float32)
         filters = tf.convert_to_tensor(filters, dtype=tf.float32)
         covered = filters > 0
-        # Band amplitude is `amplitude @ kernel.T`, as in `photometry`
-        weight = _trapz_weights(wavelength[0, 0][:, None])[:, 0] * filters
-        weight *= wavelength[0, 0]
-        kernel = tf.math.divide_no_nan(
-            weight, tf.reduce_sum(weight, axis=-1, keepdims=True)
-        )
+        # Band amplitude is `amplitude @ kernel`, as in `photometry_amp`
+        kernel = band_kernel(wavelength[0, 0], tf.transpose(filters))
 
         def rms(resid, sig, scale, ok):
             # Inverse-variance weighted rms excess fractional error, per column: the
@@ -2102,23 +2098,16 @@ class TFPAEModel(ks.Model):
                 covered[None] & ~bin_mask[:, None, :], axis=-1
             )
             band_sigma = tf.sqrt(
-                tf.matmul(
-                    tf.square(tf.where(bin_mask, bin_sigma, 0)),
-                    tf.square(kernel),
-                    transpose_b=True,
-                )
+                tf.matmul(tf.square(tf.where(bin_mask, bin_sigma, 0)), tf.square(kernel))
             )
             sigma_ref_band = tf.sqrt(
-                tf.matmul(
-                    tf.square(sigma_ref)[None], tf.square(kernel), transpose_b=True
-                )
+                tf.matmul(tf.square(sigma_ref)[None], tf.square(kernel))
             )
             band_scale = tf.sqrt(
-                tf.square(tf.matmul(bin_pred, kernel, transpose_b=True))
-                + tf.square(sigma_ref_band)
+                tf.square(tf.matmul(bin_pred, kernel)) + tf.square(sigma_ref_band)
             )
             r_band = rms(
-                tf.matmul(bin_true - bin_pred, kernel, transpose_b=True),
+                tf.matmul(bin_true - bin_pred, kernel),
                 band_sigma,
                 band_scale,
                 usable,
