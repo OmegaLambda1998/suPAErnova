@@ -709,3 +709,50 @@ class TFNFlowModel(ks.Model):
     def set_seed(self, seed: int = 0) -> None:
         seed = self.seed + seed
         self.rng.reset_from_seed(seed)
+
+
+class TFNFlowInference:
+    """A trained flow without its training data: what Sim and Posterior call.
+
+    Built with placeholder weights, which a model file then overwrites.
+    """
+
+    u_to_z = TFNFlowModel.u_to_z
+    z_to_u = TFNFlowModel.z_to_u
+    z_to_u_steps = TFNFlowModel.z_to_u_steps
+
+    def __init__(
+        self,
+        *,
+        n_u_latents: int,
+        physical_latents: bool,
+        n_layers: int,
+        n_hidden_units: int,
+        activation: str | None,
+        batch_normalisation: bool,
+        sas_scale: float,
+    ) -> None:
+        self.trainable: bool = False
+        self.n_u_latents = n_u_latents
+        self.physical_latents = physical_latents
+        self.n_physical_latents = 1 if physical_latents else 0
+        self.n_flow_latents = self.n_u_latents + self.n_physical_latents
+
+        bijectors, self.permute = build_flow_bijectors(
+            self.n_flow_latents,
+            n_layers,
+            n_hidden_units,
+            None if activation is None else getattr(tf.nn, activation),
+            batch_normalisation=batch_normalisation,
+            physical_latents=physical_latents,
+            sas_scale=sas_scale,
+            mean=tf.zeros(self.n_flow_latents),
+            std=tf.ones(self.n_flow_latents),
+        )
+        self.flow = tfd.TransformedDistribution(
+            distribution=tfd.MultivariateNormalDiag(
+                loc=tf.zeros(self.n_flow_latents),
+                scale_diag=tf.ones(self.n_flow_latents),
+            ),
+            bijector=bijectors,
+        )

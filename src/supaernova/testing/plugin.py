@@ -260,7 +260,7 @@ def run_pipeline(run: Any, cache: PipelineCache | None) -> None:
             if not step.skip:
                 # What `RunConfig.run` does around `analyse`: wire each variant to the steps it
                 # requires (`setup` fills `variant_required_steps`, which `results[...]` needs)
-                kwargs = run.requirements(step.options.required_steps)
+                kwargs = run.requirements(step.options.get_required_steps())
                 step.setup(**kwargs)
                 setattr(run, step.id + "_step", step)
                 step.clear(**kwargs)

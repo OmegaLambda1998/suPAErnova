@@ -6,6 +6,7 @@ from pydantic import computed_field, model_validator
 
 from supaernova.configs.steps.variants import VariantConfig
 from supaernova.steps import Step
+from supaernova.steps.bundle import BundleStep
 from supaernova.steps.data import DataStep
 from supaernova.steps.nflow import NFlowStep
 from supaernova.steps.pae import PAEStep
@@ -13,6 +14,8 @@ from supaernova.steps.posterior import PosteriorStep
 from supaernova.steps.sim import SimStep
 
 from .input import InputConfig
+from .steps import StepConfig
+from .steps.bundle import BundleStepConfig
 from .steps.data import DataStepConfig
 from .steps.nflow import NFlowStepConfig
 from .steps.pae import PAEStepConfig
@@ -30,6 +33,7 @@ class RunConfig(InputConfig):
     data: DataStepConfig | None = None
     pae: PAEStepConfig | None = None
     nflow: NFlowStepConfig | None = None
+    bundle: BundleStepConfig | None = None
     sim: SimStepConfig | None = None
     posterior: PosteriorStepConfig | None = None
 
@@ -42,6 +46,7 @@ class RunConfig(InputConfig):
                 self.data,
                 self.pae,
                 self.nflow,
+                self.bundle,
                 self.sim,
                 self.posterior,
             ]
@@ -52,6 +57,7 @@ class RunConfig(InputConfig):
     data_step: DataStep | None = None
     pae_step: PAEStep | None = None
     nflow_step: NFlowStep | None = None
+    bundle_step: BundleStep | None = None
     sim_step: SimStep | None = None
     posterior_step: PosteriorStep | None = None
 
@@ -70,19 +76,13 @@ class RunConfig(InputConfig):
             self._raise(err)
 
         for step_config in self.step_configs:
-            for required_step in step_config.required_steps:
-                if getattr(self, required_step) is None:
+            for required_step in step_config.get_required_steps():
+                sources = self._sources(required_step, "")
+                if not sources:
                     err = f"{step_config.id} requires that {required_step} is run first, but {required_step} has not been defined!"
                     self._raise(err)
-                step = getattr(self, required_step)
-                step_variants = step.variants[:]
+                step_variants = [v for source in sources for v in source.variants]
                 variants = step_config.variants
-                if len(step.proxies.get(step.id, [])) > 0:
-                    for proxy in step.proxies[step.id]:
-                        proxy_step = getattr(self, proxy.id)
-                        if proxy_step is not None:
-                            proxy_variants = proxy_step.variants
-                            step_variants += proxy_variants
                 for i, variant in enumerate(variants):
                     if not hasattr(variant, required_step):
                         setattr(variant, required_step, i)
@@ -101,24 +101,27 @@ class RunConfig(InputConfig):
     # --- Before ---
     # --- After ---
     # === Instance Methods ===
-    def require(self, step_name: str, *, is_proxy: bool = False) -> Step:
-        step = getattr(self, step_name + "_step")
-        if step is None and not is_proxy:
-            err = f"{step_name} has not yet run"
-            self._raise(err)
-        return step
+    def _sources(self, step_name: str, suffix: str) -> list:
+        """The configs (`suffix = ""`) or steps (`"_step"`) providing `step_name`.
+
+        The step itself, then any proxies which stand in for it.
+        """
+        ids = [step_name, *(p.id for p in StepConfig.proxies.get(step_name, []))]
+        sources = [getattr(self, i + suffix) for i in ids]
+        return [source for source in sources if source is not None]
 
     def requirements(self, required_steps: list[str]) -> dict[str, Step]:
         steps = {}
         for required_step in required_steps:
-            steps[required_step] = self.require(required_step)
-            required = getattr(self, required_step)
-            steps = {**self.requirements(required.required_steps), **steps}
-            if len(required.proxies.get(required.id, [])) > 0:
-                for proxy_step in required.proxies[required.id]:
-                    proxy_require = self.require(proxy_step.id, is_proxy=True)
-                    if proxy_require is not None:
-                        steps[proxy_step.id] = proxy_require
+            sources = self._sources(required_step, "_step")
+            if not sources:
+                err = f"{required_step} has not yet run"
+                self._raise(err)
+            step = getattr(self, required_step + "_step")
+            if step is not None:
+                config = getattr(self, required_step)
+                steps = {**self.requirements(config.get_required_steps()), **steps}
+            steps.update({source.id: source for source in sources})
         return steps
 
     def run(self) -> None:
@@ -127,7 +130,7 @@ class RunConfig(InputConfig):
                 self.log.info(f"Executing {step.name}")
                 start_time = time()
                 args = []
-                kwargs = self.requirements(step.options.required_steps)
+                kwargs = self.requirements(step.options.get_required_steps())
                 step.analyse(*args, **kwargs)
                 setattr(self, step.id + "_step", step)
                 step.clear(*args, **kwargs)

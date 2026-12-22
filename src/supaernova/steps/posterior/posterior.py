@@ -12,6 +12,7 @@ from supaernova.analysis.dispersion import DispersionPlotter
 from supaernova.analysis.distribution import DistributionPlotter
 from supaernova.analysis.masks import sn_masks
 from supaernova.analysis.spectra import SpectraPlotter
+from supaernova.bundle.artefacts import resolve_artefacts
 from supaernova.configs.callbacks import callback
 from supaernova.configs.steps.data import DataStepResult, SNPAEData
 from supaernova.configs.steps.posterior import (
@@ -285,8 +286,11 @@ class Posterior(ModelStep[PosteriorConfig]):
         **kwargs: Any,
     ) -> None:
         # === Previous Step Variables ===
-        self.nflow = nflow.model
-        self.pae = pae.model
+        artefacts = resolve_artefacts(pae, nflow)
+        artefacts.check_data(data)
+        artefacts.check_band_error(self.options.band_error)
+        self.nflow = artefacts.nflow
+        self.pae = artefacts.pae
         self.data = data.data
         self.train_data = data.train_data[self.kfold % len(data.train_data)]
         self.test_data = data.test_data[self.kfold % len(data.test_data)]
@@ -302,14 +306,10 @@ class Posterior(ModelStep[PosteriorConfig]):
             )
 
         self.min_redshift = self.options.min_redshift or max(
-            nflow.min_redshift,
-            pae.min_redshift,
-            data.min_redshift,
+            artefacts.min_redshift, data.min_redshift
         )
         self.max_redshift = self.options.max_redshift or min(
-            nflow.max_redshift,
-            pae.max_redshift,
-            data.max_redshift,
+            artefacts.max_redshift, data.max_redshift
         )
         self.min_train_redshift = self.options.min_train_redshift or self.min_redshift
         self.max_train_redshift = self.options.max_train_redshift or self.max_redshift
@@ -319,10 +319,10 @@ class Posterior(ModelStep[PosteriorConfig]):
         self.max_val_redshift = self.options.max_val_redshift or self.max_redshift
 
         self.min_phase = self.options.min_phase or max(
-            nflow.min_phase, pae.min_phase, data.min_phase
+            artefacts.min_phase, data.min_phase
         )
         self.max_phase = self.options.max_phase or min(
-            nflow.max_phase, pae.max_phase, data.max_phase
+            artefacts.max_phase, data.max_phase
         )
         self.min_train_phase = self.options.min_train_phase or self.min_phase
         self.max_train_phase = self.options.max_train_phase or self.max_phase
@@ -332,14 +332,10 @@ class Posterior(ModelStep[PosteriorConfig]):
         self.max_val_phase = self.options.max_val_phase or self.max_phase
 
         self.min_wavelength = self.options.min_wavelength or max(
-            nflow.min_wavelength,
-            pae.min_wavelength,
-            data.min_wavelength,
+            artefacts.min_wavelength, data.min_wavelength
         )
         self.max_wavelength = self.options.max_wavelength or min(
-            nflow.max_wavelength,
-            pae.max_wavelength,
-            data.max_wavelength,
+            artefacts.max_wavelength, data.max_wavelength
         )
         self.min_train_wavelength = (
             self.options.min_train_wavelength or self.min_wavelength
@@ -364,27 +360,8 @@ class Posterior(ModelStep[PosteriorConfig]):
         self.spec_dim = data.spec_dim
         self.wl_dim = data.wl_dim
 
-        # --- ΔM Support ---
-        # Largest |ΔM| the PAE encoder produced on the training SNe. ΔM is trained to stay
-        # near zero, so a posterior ΔM beyond this is the decoder being extrapolated
-        # (None without physical latents)
-        self.delta_m_support: float | None = None
-        if pae.model.physical_latents:
-            train_mask = self.pae.stage.train_mask
-            train_sn_mask = self.pae.stage.train_sn_mask
-            train_spec_mask = self.pae.stage.train_spec_mask
-            train_wl_mask = self.pae.stage.train_wl_mask
-            train_mask_sn = np.any(
-                np.any(
-                    train_mask & train_wl_mask & train_spec_mask & train_sn_mask,
-                    axis=-1,
-                ),
-                axis=-1,
-            )
-            train_latents = pae.stages["train"][str(pae.model.stage.stage)].latents
-            self.delta_m_support = float(
-                np.max(np.abs(train_latents[train_mask_sn, -2]))
-            )
+        # Largest |ΔM| the PAE encoder produced on the training SNe
+        self.delta_m_support: float | None = artefacts.delta_m_support()
 
         self.u_latent_bounds = {}
         self.recon_error = {}
@@ -403,82 +380,14 @@ class Posterior(ModelStep[PosteriorConfig]):
                     # Redshifted filters differ slightly between SNe: use the mean curve
                     filters[f] = post_tp[..., f][rows].mean(axis=0)
         for subset in self.subsets:
-            # --- ULatent Bounds ---
-            nearest = 5
-            nflow_subset = nflow.models[subset]
-            u_latents = nflow_subset.u_latents
-            mask = getattr(self.nflow, f"{subset}_mask")[..., None]
-            sn_mask = getattr(self.nflow, f"{subset}_sn_mask")
-            spec_mask = getattr(self.nflow, f"{subset}_spec_mask")
-            wl_mask = getattr(self.nflow, f"{subset}_wl_mask")
-            mask_sn = np.any(
-                np.any(mask & wl_mask & spec_mask & sn_mask, axis=-1), axis=-1
-            )
-            u_latents_min = np.min(u_latents[mask_sn], axis=0) / nearest
-            u_latents_max = np.max(u_latents[mask_sn], axis=0) / nearest
-            u_latents_min = (
-                np.where(
-                    u_latents_min > 0,
-                    np.ceil(u_latents_min),
-                    np.floor(u_latents_min),
-                )
-                * nearest
-            )
-            u_latents_max = (
-                np.where(
-                    u_latents_max > 0,
-                    np.ceil(u_latents_max),
-                    np.floor(u_latents_max),
-                )
-                * nearest
-            )
-            u_latents_min = np.min(u_latents_min)
-            u_latents_max = np.max(u_latents_max)
-            u_latents_bounds = (u_latents_min, u_latents_max)
-            self.u_latent_bounds[subset] = u_latents_bounds
-
-            # --- Reconstruction Error ---
-            stage = self.pae.stage
-            subset_data = stage.data
-            phase = subset_data.phase
-            amplitude = subset_data.amplitude
-            sigma = subset_data.sigma
-            wavelength = subset_data.wavelength
-            throughput = subset_data.throughput
-            effective_wavelength = subset_data.effective_wavelength
-            spectra_mask = subset_data.spectra_mask
-            phot_mask = subset_data.phot_mask
-            mask = stage.mask
-            sn_mask = stage.sn_mask
-            spec_mask = stage.spec_mask
-            wl_mask = stage.wl_mask
-
-            errors = pae.model.recon_error(
-                (
-                    phase,
-                    amplitude,
-                    sigma,
-                    mask,
-                    sn_mask,
-                    spec_mask,
-                    wl_mask,
-                    wavelength,
-                    sigma,
-                    throughput,
-                    effective_wavelength,
-                    spectra_mask,
-                    phot_mask,
-                ),
-                pae.min_phase,
-                pae.max_phase,
-                filters,
-            )
-
-            self.recon_error[subset] = errors[0]
-            self.sigma_ref[subset] = errors[1]
-            self.recon_error_band[subset] = errors[2]
-            self.sigma_ref_band[subset] = errors[3]
-            self.recon_error_centers[subset] = errors[5]
+            self.u_latent_bounds[subset] = artefacts.u_latent_bounds(subset)
+            (
+                self.recon_error[subset],
+                self.sigma_ref[subset],
+                self.recon_error_band[subset],
+                self.sigma_ref_band[subset],
+                self.recon_error_centers[subset],
+            ) = artefacts.recon_error(filters)
 
         # --- Stages ---
         i = 0

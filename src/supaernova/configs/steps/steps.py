@@ -82,6 +82,10 @@ class StepConfig(CallbackConfig):
     # --- Before ---
     # --- After ---
     # === Instance Methods ===
+    def get_required_steps(self) -> list[str]:
+        """The steps (or their proxies) which must run before this one."""
+        return self.required_steps
+
     def __init__(self, **input_config: Any) -> None:
         input_config = deepcopy(input_config)
         paths = input_config.get("paths")

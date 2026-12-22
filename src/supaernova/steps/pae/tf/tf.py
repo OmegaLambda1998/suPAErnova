@@ -87,7 +87,6 @@ class TFPAEEncoder(ks.layers.Layer):
         ]
         self.encode_spec_layer: ks.layers.Dense
         self.encode_output_layer: ks.layers.Dense
-        self.repeat_latent_layer: ks.layers.RepeatVector
 
     @override
     def build(self, input_shape: tuple[int, int, int]) -> None:
@@ -137,9 +136,6 @@ class TFPAEEncoder(ks.layers.Layer):
             use_bias=False,
             name="PAEEDenseLatents",
         )
-
-        # Repeat latent vector to match spec_dim
-        self.repeat_latent_layer = ks.layers.RepeatVector(spec_dim, name="PAEERepeat")
 
     @override
     def call(
@@ -275,8 +271,10 @@ class TFPAEEncoder(ks.layers.Layer):
         # Mask latents which aren't being trained
         latents = tf.where(latent_mask, latents, tf.zeros_like(latents))
 
-        # Repeat latent layers across spec_dim
-        return self.repeat_latent_layer(latents)
+        # Repeat latents across the input's epochs, which needn't number the training `spec_dim`
+        return tf.repeat(
+            tf.expand_dims(latents, axis=-2), tf.shape(inputs)[-2], axis=-2
+        )
 
     @override
     def __call__(

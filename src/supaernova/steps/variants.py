@@ -86,25 +86,33 @@ class Variant[C: VariantConfig, S: Step](Step[C]):
             variant = self.variants[name]
             variant_kwargs = {}
             self.variant_required_steps[name] = {}
-            for key, val in kwargs.items():
-                k = cast("int | str", variant.options.get(key))
-                rstep = None
-                if k is not None:
-                    n = list(val.variants.keys())[k] if isinstance(k, int) else k
-                    if n in val.variants:
-                        rstep = val
-                    elif len(val.proxies[val.id]) > 0:
-                        for p in val.proxies[val.id]:
-                            proxy = kwargs.get(p.id)
-                            if proxy is not None and n in proxy.variants:
-                                rstep = proxy
-                                break
-                    if rstep:
-                        rstep._setup(*args, **{**kwargs, "variants": [n]})
-                        v = rstep.results[n]
-                        variant_kwargs[key] = v
-                        rstep.clear(*args, **{**kwargs, "variants": [n]})
-                        self.variant_required_steps[name][key] = (rstep, n)
+            # A step is missing from `kwargs` when only a proxy stands in for it
+            keys = list(kwargs) + [
+                key
+                for key, proxies in Step.proxies.items()
+                if key not in kwargs and any(p.id in kwargs for p in proxies)
+            ]
+            for key in keys:
+                k = cast("int | str | None", variant.options.get(key))
+                if k is None:
+                    continue
+                ids = [key, *(p.id for p in Step.proxies.get(key, []))]
+                candidates = [
+                    (n, source)
+                    for source in (kwargs.get(i) for i in ids)
+                    if source is not None
+                    for n in source.variants
+                ]
+                if isinstance(k, int):
+                    n, rstep = candidates[k]
+                else:
+                    n, rstep = next((c for c in candidates if c[0] == k), (k, None))
+                if rstep is None:
+                    continue
+                rstep._setup(*args, **{**kwargs, "variants": [n]})
+                variant_kwargs[key] = rstep.results[n]
+                rstep.clear(*args, **{**kwargs, "variants": [n]})
+                self.variant_required_steps[name][key] = (rstep, n)
             variant.setup(*args, **variant_kwargs)
 
     @override

@@ -5,6 +5,7 @@ from tqdm import tqdm
 
 from supaernova.analysis import Plotter
 from supaernova.analysis.spectra import SpectraPlotter
+from supaernova.bundle.artefacts import resolve_artefacts
 from supaernova.configs.callbacks import callback
 from supaernova.configs.steps.data import (
     DataStepResult,
@@ -61,6 +62,7 @@ class Sim(Step[SimConfig]):
 
         # === Setup Variables ===
         self.setup_attributes: set[str] = {
+            "artefacts",
             "nflow",
             "pae",
             "real_data",
@@ -144,8 +146,10 @@ class Sim(Step[SimConfig]):
         nflow: "NFlowStepResult",
         **kwargs: "Any",
     ) -> None:
-        self.nflow = nflow.model
-        self.pae = pae.model
+        self.artefacts = resolve_artefacts(pae, nflow)
+        self.artefacts.check_data(data)
+        self.nflow = self.artefacts.nflow
+        self.pae = self.artefacts.pae
         self.real_data = data
 
         if (
@@ -231,15 +235,12 @@ class Sim(Step[SimConfig]):
         if not any(sample):
             return phys
 
-        # Encoded [ΔM, Δp] of the unmasked PAE training SNe
-        encoded = np.asarray(self.nflow.train_cov_latents)[
-            np.asarray(self.nflow.train_mask)[:, 0]
-        ]
+        # (mean, std) of the encoded [ΔM, Δp] of the PAE training SNe
+        stats = self.artefacts.physical_latent_stats()
         for i, (name, enabled) in enumerate(zip(("ΔM", "Δp"), sample, strict=True)):
             if not enabled:
                 continue
-            mean = float(np.mean(encoded[:, i]))
-            std = float(np.std(encoded[:, i]))
+            mean, std = (float(v) for v in stats[i])
             self.log.debug(f"Sampling {name} ~ N({mean:.4g}, {std:.4g})")
             phys[:, i] = self.rng.normal(mean, std, self.sn_dim)
         return phys
