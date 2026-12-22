@@ -1,6 +1,6 @@
 {
  "config.backend": "tf",
- "config.band_error": "measured",
+ "config.band_error": "propagated",
  "config.bias_end": 0.5,
  "config.bias_max": null,
  "config.bias_mean": 0.0,

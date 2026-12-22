@@ -236,10 +236,10 @@ class PosteriorConfig(BackendConfig):
     # Hessian) covariance (a dense per-SN mass matrix), then re-whitens from the samples of the first
     # `covariance_window` fraction of adaption and finishes adaption there.
     covariance_window: Annotated[float, Field(gt=0, lt=1)] = 0.4
-    # Model error of a photometric band. "measured" (default) uses the band-level error measured on the PAE's
-    # round trip (`recon_error_band`). "propagated" integrates the spectral rows' per-pixel model error through
-    # the band's filter, so a spectrum and its own synthetic photometry carry the same model uncertainty.
-    band_error: Literal["measured", "propagated"] = "measured"
+    # Model error of a photometric band. "propagated" (default) integrates the spectral rows' per-pixel model error
+    # through the band's filter, so a spectrum and its own synthetic photometry carry the same model uncertainty.
+    # "measured" uses the band-level error measured on the PAE's round trip (`recon_error_band`).
+    band_error: Literal["measured", "propagated"] = "propagated"
     # Walker start jitter, in standard deviations of the whitened frame. 0 starts every walker at the MAP.
     init_dispersion: NonNegativeFloat = 1.0
     # The Laplace Hessian is taken by central differences of the gradient (the
