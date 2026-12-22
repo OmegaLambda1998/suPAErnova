@@ -909,6 +909,8 @@ class Posterior(ModelStep[PosteriorConfig]):
             min_phase=train.min_phase,
             max_phase=train.max_phase,
             delta_m_support=train.delta_m_support,
+            # The u-latent masks need the flow, which train and test share
+            nflow=train.nflow,
             u_latent_bounds=(
                 min(train.u_latent_bounds[0], test.u_latent_bounds[0]),
                 max(train.u_latent_bounds[-1], test.u_latent_bounds[-1]),

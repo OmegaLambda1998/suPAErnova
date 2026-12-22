@@ -7,6 +7,7 @@ ad-hoc scripts) calls `sn_masks` instead of re-deriving it, so a change to the
 selection reaches the plots and the notebooks together.
 
 Each cut is its own function (`finite_mask`, `delta_m_support_mask`, `u_latents_mask`,
+`outlier_mask`,
 `peak_phase_mask`, `r_hat_mask`, `boone_masks`), switched on or off in `MaskOptions`.
 Edit `DEFAULT_OPTIONS` to change the selection everywhere.
 
@@ -20,6 +21,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
+from scipy.stats import chi2, norm
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -28,13 +30,18 @@ if TYPE_CHECKING:
 
 @dataclass
 class MaskOptions:
-    """Which cuts feed the SNPAE mask (`SNMasks.snpae`). The defaults are the baseline."""
+    """Which cuts feed the SNPAE mask (`SNMasks.snpae`). The defaults are the headline selection."""
 
     # Max-central |ΔM| within the largest |ΔM| the encoder produced on its training SNe
     # (`model.delta_m_support`). Skipped if the model has none.
     delta_m_support: bool = False
     # Max-central (ΔAv, u1, u2, u3) inside `model.u_latent_bounds`
     u_latents: bool = False
+    # Drop SNe unusual in both their latents and ΔM (`outlier_mask`). `outlier_alpha`
+    # sets both thresholds. This cuts on ΔM, so it lowers the ΔM scatter partly by
+    # construction: quote results with and without it
+    outlier: bool = True
+    outlier_alpha: float = 0.05
     # Peak phase (observed phase + max-central Δp·range) within `peak_phase_max` days of 0
     peak_phase: bool = False
     peak_phase_max: float = 5.0
@@ -116,6 +123,35 @@ def u_latents_mask(
     max_us = _at_central(hmc.samples, central)[:, 2:6]
     bounds = model.u_latent_bounds
     return np.all((max_us > bounds[0]) & (max_us < bounds[-1]), axis=-1)
+
+
+def outlier_mask(
+    model: Any,
+    hmc: Any,
+    central: "npt.NDArray[np.intp]",
+    reference: "npt.NDArray[np.bool_]",
+    alpha: float = 0.05,
+) -> "npt.NDArray[np.bool_]":
+    """Drop SNe that are unusual in both their u latents and their ΔM (model order).
+
+    An SN is cut only if, at its max-central sample, both
+      |u|² > the χ²_k quantile (k u latents, ΔAv included if the NFlow models it), and
+      |ΔM - median| / NMAD > the two-sided normal quantile,
+    each with false-positive rate √`alpha`, so that an ordinary SN is cut with
+    probability `alpha` if the two are independent. The u latents are standard normal
+    under their prior; ΔM has none, so it is scaled by the `reference` SNe.
+    """
+    # Column 2 is u_delta_av, unused (not a latent) without NFlow physical latents
+    start = 2 if model.nflow.physical_latents else 3
+    u = _at_central(hmc.samples, central)[:, start:]
+    delta_m = _at_central(hmc.delta_m, central)
+    ref = delta_m[reference & np.isfinite(delta_m)]
+    median = np.median(ref)
+    nmad = 1.4826 * np.median(np.abs(ref - median))
+    tail = np.sqrt(alpha)
+    odd_latents = np.sum(u**2, axis=-1) > chi2.isf(tail, u.shape[-1])
+    odd_delta_m = np.abs(delta_m - median) > norm.isf(tail / 2) * nmad
+    return ~(odd_latents & odd_delta_m)
 
 
 def peak_phase_mask(
@@ -220,6 +256,15 @@ def compute_sn_masks(
 
     # === Boone+21 (Twins / SALT) masks ===
     twins_mask, salt_mask = boone_masks(names, twins)
+
+    # Last, as ΔM is scaled by the SNe that pass everything else
+    if options.outlier:
+        reference = sn & snpae & twins_mask & salt_mask
+        if not np.any(reference):
+            reference = sn & snpae
+        snpae &= outlier_mask(
+            model, hmc, central, reference[np.argsort(order)], options.outlier_alpha
+        )[order]
 
     combined = sn & snpae & twins_mask & salt_mask
     if np.count_nonzero(combined) == 0:
